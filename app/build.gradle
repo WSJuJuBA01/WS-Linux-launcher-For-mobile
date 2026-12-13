@@ -6,8 +6,8 @@ android {
         applicationId 'ws.linux'
         minSdk 26
         targetSdk 28   // не поднимать: иначе Android запретит запуск proot
-        versionCode 1
-        versionName '1.0'
+        versionCode 2
+        versionName '1.4'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -15,7 +15,5 @@ android {
     }
 }
 dependencies {
-    implementation 'com.github.termux.termux-app:terminal-view:v0.118.0'
-    implementation 'com.github.termux.termux-app:terminal-emulator:v0.118.0'
     implementation 'org.tukaani:xz:1.9'
 }
