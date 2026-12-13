@@ -13,6 +13,7 @@
             android:windowSoftInputMode="adjustResize|stateVisible"
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden"/>
         <activity android:name=".VmActivity"
+            android:screenOrientation="sensorLandscape"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden"/>
     </application>
