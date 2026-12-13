@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;height:100%;background:#000}
+body{display:flex;flex-direction:column}
+#s{flex:1;min-height:0}
+#bar{display:flex}
+button{flex:1;padding:12px 0}
+#t{position:fixed;top:0;width:1px;height:1px;opacity:0}
+</style>
+<div id="s"></div><div id="bar"></div>
+<input id="t" type="password" autocomplete="off">
+<script type="module">
+import RFB from 'https://cdn.jsdelivr.net/gh/novnc/noVNC@v1.5.0/core/rfb.js';
+const s = document.getElementById('s'), t = document.getElementById('t'), bar = document.getElementById('bar');
+let r;
+function go() {
+  r = new RFB(s, 'ws://127.0.0.1:5700');
+  r.scaleViewport = true;
+  r.focusOnClick = false;
+  r.addEventListener('disconnect', () => setTimeout(go, 2000));
+}
+go();
+const keys = {'⌨':0, 'Esc':0xff1b, 'Tab':0xff09, '↑':0xff52, '↓':0xff54, 'Enter':0xff0d};
+for (const [name, code] of Object.entries(keys)) {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.onpointerdown = e => e.preventDefault();
+  b.onclick = () => { if (code) r.sendKey(code); else { t.blur(); t.focus(); } };
+  bar.append(b);
+}
+function type(c) {
+  const n = c.codePointAt(0), shift = /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(c);
+  if (shift) r.sendKey(0xffe1, 'ShiftLeft', true);
+  r.sendKey(n < 256 ? n : 0x01000000 + n);
+  if (shift) r.sendKey(0xffe1, 'ShiftLeft', false);
+}
+t.value = ' ';
+t.oninput = () => {
+  if (!t.value) r.sendKey(0xff08);
+  else for (const c of t.value.slice(1)) type(c);
+  t.value = ' ';
+};
+t.onkeydown = e => { if (e.key === 'Enter') r.sendKey(0xff0d); };
+</script>
