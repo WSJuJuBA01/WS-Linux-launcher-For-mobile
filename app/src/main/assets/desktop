@@ -1,0 +1,17 @@
+#!/bin/sh
+command -v apt-get >/dev/null || { echo "Интерфейс есть только для Debian/Ubuntu"; exit 1; }
+export DEBIAN_FRONTEND=noninteractive
+if [ ! -f /root/.desktop-ok ]; then
+  echo "Первая настройка, это долго. Не закрывай приложение."
+  dpkg --configure -a
+  apt-get update && apt-get install -y --no-install-recommends \
+    xfce4 xfce4-terminal dolphin breeze-icon-theme tigervnc-standalone-server \
+    dbus-x11 websockify fonts-dejavu-core || exit 1
+  touch /root/.desktop-ok
+fi
+rm -rf /tmp/.X1-lock /tmp/.X11-unix/X1
+Xvnc :1 -geometry 1280x600 -depth 16 -localhost -SecurityTypes None >/tmp/x.log 2>&1 &
+sleep 3
+export DISPLAY=:1
+websockify 127.0.0.1:5700 127.0.0.1:5901 >/tmp/ws.log 2>&1 &
+dbus-launch --exit-with-session startxfce4
