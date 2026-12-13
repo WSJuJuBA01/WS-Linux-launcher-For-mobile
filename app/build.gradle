@@ -15,7 +15,7 @@ android {
     }
 }
 dependencies {
-    implementation 'com.github.termux.termux-app:terminal-view:0.118.0'
-    implementation 'com.github.termux.termux-app:terminal-emulator:0.118.0'
+    implementation 'com.github.termux.termux-app:terminal-view:v0.118.0'
+    implementation 'com.github.termux.termux-app:terminal-emulator:v0.118.0'
     implementation 'org.tukaani:xz:1.9'
 }
