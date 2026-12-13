@@ -8,6 +8,8 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import com.termux.terminal.*;
 import com.termux.view.*;
+import java.io.*;
+import java.nio.file.Files;
 import java.util.*;
 
 public class TermActivity extends Activity {
@@ -18,6 +20,15 @@ public class TermActivity extends Activity {
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
         String r = getFilesDir() + "/os/" + getIntent().getStringExtra("os");
+        try (InputStream in = getAssets().open("vm")) {
+            File f = new File(r, "usr/local/bin/vm");
+            f.getParentFile().mkdirs();
+            f.delete();
+            Files.copy(in, f.toPath());
+            f.setExecutable(true);
+        } catch (IOException e) {
+            Toast.makeText(this, e.toString(), Toast.LENGTH_LONG).show();
+        }
         String[] args = {"proot", "--link2symlink", "--kill-on-exit", "--sysvipc", "-0", "-r", r,
             "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", r + "/tmp:/dev/shm", "-w", "/root",
             "/usr/bin/env", "-i", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
@@ -38,13 +49,17 @@ public class TermActivity extends Activity {
         root.setOrientation(1);
         root.addView(view, new LinearLayout.LayoutParams(-1, 0, 1));
         String[][] k = {{"ESC", "\u001b"}, {"TAB", "\t"}, {"CTRL", null}, {"↑", "\u001b[A"},
-            {"↓", "\u001b[B"}, {"←", "\u001b[D"}, {"→", "\u001b[C"}, {"GUI", "desktop\n"}};
+            {"↓", "\u001b[B"}, {"←", "\u001b[D"}, {"→", "\u001b[C"}, {"VM", "vm\n"}, {"📺", ""}};
         for (String[] x : k) {
             Button btn = new Button(this);
             btn.setText(x[0]);
             btn.setPadding(0, 0, 0, 0);
             btn.setFocusable(false);
-            btn.setOnClickListener(v -> { if (x[1] == null) ctrl = true; else session.write(x[1]); });
+            btn.setOnClickListener(v -> {
+                if (x[0].equals("📺")) startActivity(new Intent(this, VmActivity.class));
+                else if (x[1] == null) ctrl = true;
+                else session.write(x[1]);
+            });
             keys.addView(btn, new LinearLayout.LayoutParams(0, -2, 1));
         }
         root.addView(keys);
@@ -102,4 +117,4 @@ public class TermActivity extends Activity {
         public void logStackTraceWithMessage(String t, String m, Exception e) {}
         public void logStackTrace(String t, Exception e) {}
     }
-                                }
+}
