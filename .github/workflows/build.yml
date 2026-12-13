@@ -1,0 +1,28 @@
+name: build
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - uses: actions/cache@v4
+        with: { path: ~/.android/debug.keystore, key: debugkey }
+      - name: proot
+        run: |
+          R=https://packages.termux.dev/apt/termux-main
+          curl -fsSL $R/dists/stable/main/binary-aarch64/Packages -o P
+          for p in proot libtalloc libandroid-shmem; do
+            f=$(awk -v p=$p '$1=="Package:"{x=$2==p} x&&$1=="Filename:"{print $2}' P)
+            curl -fsSL $R/$f -o $p.deb
+            dpkg-deb -x $p.deb x
+          done
+          U=x/data/data/com.termux/files/usr
+          mkdir -p app/src/main/assets
+          cp -L $U/bin/proot $U/libexec/proot/loader $U/lib/libtalloc.so.2 $U/lib/libandroid-shmem.so app/src/main/assets/
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: WSLinux, path: app/build/outputs/apk/debug/*.apk }
