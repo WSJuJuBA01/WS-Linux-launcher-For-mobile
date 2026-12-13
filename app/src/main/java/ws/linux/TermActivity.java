@@ -3,12 +3,14 @@ package ws.linux;
 import android.app.Activity;
 import android.content.*;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.*;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import com.termux.terminal.*;
 import com.termux.view.*;
 import java.io.*;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.util.*;
 
@@ -19,20 +21,24 @@ public class TermActivity extends Activity {
 
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         String r = getFilesDir() + "/os/" + getIntent().getStringExtra("os");
-        try (InputStream in = getAssets().open("vm")) {
-            File f = new File(r, "usr/local/bin/vm");
-            f.getParentFile().mkdirs();
-            f.delete();
-            Files.copy(in, f.toPath());
-            f.setExecutable(true);
-        } catch (IOException e) {
-            Toast.makeText(this, e.toString(), Toast.LENGTH_LONG).show();
+        for (String name : new String[]{"vm", "desktop"}) {
+            try (InputStream in = getAssets().open(name)) {
+                File f = new File(r, "usr/local/bin/" + name);
+                f.getParentFile().mkdirs();
+                f.delete();
+                Files.copy(in, f.toPath());
+                f.setExecutable(true);
+            } catch (IOException e) {
+                Toast.makeText(this, e.toString(), Toast.LENGTH_LONG).show();
+            }
         }
         String[] args = {"proot", "--link2symlink", "--kill-on-exit", "--sysvipc", "-0", "-r", r,
             "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", r + "/tmp:/dev/shm", "-w", "/root",
             "/usr/bin/env", "-i", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
-            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "/bin/sh", "-l"};
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "/bin/sh", "-lc", "command -v apt-get >/dev/null && desktop; exec /bin/sh -l"};
         List<String> env = new ArrayList<>();
         for (Map.Entry<String, String> e : MainActivity.env(this).entrySet())
             env.add(e.getKey() + "=" + e.getValue());
@@ -65,6 +71,16 @@ public class TermActivity extends Activity {
         root.addView(keys);
         setContentView(root);
         view.requestFocus();
+
+        // ждём рабочий стол и открываем экран сами
+        if (new File(r, "usr/bin/apt-get").exists()) new Thread(() -> {
+            while (!isDestroyed()) {
+                try (Socket s = new Socket("127.0.0.1", 5700)) {
+                    runOnUiThread(() -> startActivity(new Intent(this, VmActivity.class)));
+                    return;
+                } catch (IOException e) { SystemClock.sleep(1000); }
+            }
+        }).start();
     }
 
     @Override public void onBackPressed() { moveTaskToBack(true); }
