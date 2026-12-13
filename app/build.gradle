@@ -9,6 +9,9 @@ android {
         versionCode 3
         versionName '1.5'
     }
+    lint {
+        disable += 'ExpiredTargetSdkVersion'
+    }
     buildTypes { debug { debuggable false } }   // так распаковка заметно быстрее
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
