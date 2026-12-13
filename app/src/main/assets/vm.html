@@ -91,4 +91,7 @@ t.oninput = () => {
   t.value = ' ';
 };
 t.onkeydown = e => { if (e.key === 'Enter') r.sendKey(0xff0d); };
+const ic = d => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="${d}"/></svg>`;
+bar.children[0].innerHTML = ic('M3 6h18v12H3zM7 10h0M12 10h0M17 10h0M8 14h8');
+bar.children[1].innerHTML = ic('M7 8h10a5 5 0 0 1 0 10l-3-3h-4l-3 3A5 5 0 0 1 7 8zM8 10v4M6 12h4M16 12h0');
 </script>
