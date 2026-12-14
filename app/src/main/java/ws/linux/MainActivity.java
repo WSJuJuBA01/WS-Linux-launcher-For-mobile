@@ -1,897 +1,1970 @@
 package ws.linux;
 
-import android.app.*;
-import android.content.*;
-import android.content.res.ColorStateList;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.database.Cursor;
+import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.*;
-import android.net.*;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
-import android.system.Os;
-import android.view.*;
+import android.provider.OpenableColumns;
+import android.view.Gravity;
+import android.view.View;
 import android.widget.*;
-import java.io.*;
-import java.net.*;
-import java.nio.file.*;
-import java.util.*;
-import org.apache.commons.compress.archivers.tar.*;
-import org.tukaani.xz.XZInputStream;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 public class MainActivity extends Activity {
-    static final String HOST = "https://images.linuxcontainers.org";
+    private static final int PICK_ISO = 4102;
 
-    static final String[][] OS = {
-        {"Debian 13", "debian-trixie", "debian;trixie"},
-        {"Ubuntu 24.04", "ubuntu-noble", "ubuntu;noble"},
-        {"Kali Linux", "kali-current", "kali;current"},
-        {"Arch Linux ARM (XFCE)", "archlinux-current", "archlinux;current"},
-        {"Debian 13 + KDE Plasma", "debian-trixie-kde", "debian;trixie"}
-    };
+    private static final int C_BG = 0xFF0D111B;
+    private static final int C_CARD = 0xFF171E2B;
+    private static final int C_TEXT = 0xFFF4F6FC;
+    private static final int C_MUTED = 0xFF9AA7BD;
+    private static final int C_ACCENT = 0xFF718FFF;
+    private static final int C_GREEN = 0xFF74D99A;
+    private static final int C_ORANGE = 0xFFFFC875;
+    private static final int C_RED = 0xFFFF7777;
 
-    static final int[] COLOR = {
-        0xFFC2185B,
-        0xFFE65100,
-        0xFF1565C0,
-        0xFF1793D1,
-        0xFF6D49A5
-    };
+    private final ArrayList<VM> machines = new ArrayList<>();
+    private final ConcurrentHashMap<String, AtomicBoolean> downloadJobs =
+            new ConcurrentHashMap<>();
+    private final Handler handler = new Handler(Looper.getMainLooper());
 
-    static volatile String status = "Выбери систему";
-    static volatile int progress = -1;
-    static volatile boolean busy, ready, live, stopped;
-    static volatile long since;
-    static volatile Process proc;
-    static final ArrayDeque<String> log = new ArrayDeque<>();
+    private FrameLayout frame;
+    private ScrollView scroll;
+    private LinearLayout content;
+    private LinearLayout list;
+    private TextView emptyText;
+    private TextView globalStatus;
+    private VM pendingVm;
+    private boolean preparing;
 
-    final Handler handler = new Handler(Looper.getMainLooper());
-    final TextView[] info = new TextView[OS.length];
+    private static class VM {
+        String id;
+        String name;
+        String arch = "aarch64";
+        String osName = "Своя ISO";
+        String iso = "";
+        String downloadUrl = "";
+        String sourceUri = "";
+        String state = "queued";
+        String statusText = "Ожидает подготовки";
 
-    TextView head, time, out;
-    ProgressBar bar;
+        long downloaded = 0;
+        long totalBytes = -1;
 
-    final Runnable tick = new Runnable() {
-        public void run() {
-            head.setText(status);
+        int progress = 0;
+        int ram = 2048;
+        int cores = 2;
+        int disk = 32;
 
-            long s = (SystemClock.elapsedRealtime() - since) / 1000;
-            boolean working = busy && !live;
+        boolean installed = false;
 
-            time.setText(
-                working
-                    ? String.format("прошло %d:%02d", s / 60, s % 60)
-                    : ""
-            );
+        JSONObject toJson() throws JSONException {
+            JSONObject o = new JSONObject();
 
-            bar.setVisibility(working ? View.VISIBLE : View.GONE);
-            bar.setIndeterminate(progress < 0);
+            o.put("id", id);
+            o.put("name", name);
+            o.put("arch", arch);
+            o.put("osName", osName);
+            o.put("iso", iso);
+            o.put("downloadUrl", downloadUrl);
+            o.put("sourceUri", sourceUri);
+            o.put("state", state);
+            o.put("statusText", statusText);
+            o.put("downloaded", downloaded);
+            o.put("totalBytes", totalBytes);
+            o.put("progress", progress);
+            o.put("ram", ram);
+            o.put("cores", cores);
+            o.put("disk", disk);
+            o.put("installed", installed);
 
-            if (progress >= 0) {
-                bar.setProgress(progress);
-            }
-
-            for (int i = 0; i < OS.length; i++) {
-                info[i].setText(
-                    new File(dir(OS[i]), ".ok").exists()
-                        ? "Установлен · нажми для запуска"
-                        : "Нажми, чтобы установить"
-                );
-            }
-
-            synchronized (log) {
-                out.setText(String.join("\n", log));
-            }
-
-            if (busy) {
-                getWindow().addFlags(
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                );
-            } else {
-                getWindow().clearFlags(
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                );
-            }
-
-            if (ready) {
-                ready = false;
-                screen();
-            }
-
-            handler.postDelayed(this, 700);
+            return o;
         }
-    };
+
+        static VM fromJson(JSONObject o) throws JSONException {
+            VM vm = new VM();
+
+            vm.id = o.getString("id");
+            vm.name = o.optString("name", "Linux VM");
+            vm.arch = o.optString("arch", "aarch64");
+            vm.osName = o.optString("osName", "Своя ISO");
+            vm.iso = o.optString("iso", "");
+            vm.downloadUrl = o.optString("downloadUrl", "");
+            vm.sourceUri = o.optString("sourceUri", "");
+            vm.state = o.optString("state", "ready");
+            vm.statusText = o.optString("statusText", "Готово к запуску");
+
+            vm.downloaded = o.optLong("downloaded", 0);
+            vm.totalBytes = o.optLong("totalBytes", -1);
+
+            vm.progress = o.optInt("progress", 0);
+            vm.ram = o.optInt("ram", 2048);
+            vm.cores = o.optInt("cores", 2);
+            vm.disk = o.optInt("disk", 32);
+
+            vm.installed = o.optBoolean("installed", false);
+
+            return vm;
+        }
+    }
 
     @Override
-    public void onCreate(Bundle b) {
-        super.onCreate(b);
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(32), dp(20), dp(20));
-
-        text(root, "WS Linux", 30, 0xFFFFFFFF)
-            .setTypeface(Typeface.DEFAULT_BOLD);
-
-        text(root, "Linux в кармане, без root", 14, 0xFF8B93A7);
-
-        LinearLayout state = card(root, LinearLayout.VERTICAL);
-
-        head = text(state, "", 16, 0xFFFFFFFF);
-
-        bar = new ProgressBar(
-            this,
-            null,
-            android.R.attr.progressBarStyleHorizontal
-        );
-
-        bar.setProgressTintList(
-            ColorStateList.valueOf(0xFF4ADE80)
-        );
-
-        bar.setIndeterminateTintList(
-            ColorStateList.valueOf(0xFF4ADE80)
-        );
-
-        state.addView(
-            bar,
-            new LinearLayout.LayoutParams(-1, -2)
-        );
-
-        time = text(state, "", 12, 0xFF8B93A7);
-
-        for (int i = 0; i < OS.length; i++) {
-            final String[] os = OS[i];
-
-            LinearLayout c = card(root, LinearLayout.HORIZONTAL);
-
-            icon(c, new Ico(os[0].charAt(0), COLOR[i]), 48);
-
-            LinearLayout col = new LinearLayout(this);
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setPadding(dp(14), 0, 0, 0);
-
-            c.addView(
-                col,
-                new LinearLayout.LayoutParams(0, -2, 1)
-            );
-
-            text(col, os[0], 18, 0xFFFFFFFF);
-
-            info[i] = text(col, "", 12, 0xFF8B93A7);
-
-            ImageView trash = icon(
-                c,
-                new Ico('t', 0xFF8B93A7),
-                44
-            );
-
-            trash.setPadding(
-                dp(10),
-                dp(10),
-                dp(10),
-                dp(10)
-            );
-
-            trash.setOnClickListener(v -> remove(os));
-
-            c.setOnClickListener(v -> start(os));
-        }
-
-        LinearLayout row = new LinearLayout(this);
-        root.addView(row);
-
-        action(
-            row,
-            'm',
-            "Экран",
-            0xFF60A5FA,
-            v -> screen()
-        );
-
-        action(
-            row,
-            's',
-            "Стоп",
-            0xFFF87171,
-            v -> {
-                stopped = true;
-
-                if (proc != null) {
-                    proc.destroy();
-                }
-            }
-        );
-
-        out = text(root, "", 10, 0xFF6B7280);
-        out.setTypeface(Typeface.MONOSPACE);
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(0xFF0F1117);
-        scroll.addView(root);
-
-        setContentView(scroll);
+        loadMachines();
+        buildHome();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        handler.post(tick);
-    }
 
-    @Override
-    protected void onPause() {
-        super.onPause();
-        handler.removeCallbacks(tick);
-    }
+        for (VM vm : machines) {
+            if (getSharedPreferences("vm-state", 0)
+                    .getBoolean(vm.id, false)) {
 
-    int dp(int v) {
-        return (int) (
-            v * getResources().getDisplayMetrics().density
-        );
-    }
-
-    File dir(String[] os) {
-        return new File(
-            getFilesDir(),
-            "os/" + os[1]
-        );
-    }
-
-    void screen() {
-        startActivity(
-            new Intent(this, VmActivity.class)
-        );
-    }
-
-    TextView text(
-        LinearLayout parent,
-        String s,
-        int size,
-        int color
-    ) {
-        TextView t = new TextView(this);
-
-        t.setText(s);
-        t.setTextSize(size);
-        t.setTextColor(color);
-
-        parent.addView(t);
-
-        return t;
-    }
-
-    ImageView icon(
-        LinearLayout parent,
-        Drawable d,
-        int size
-    ) {
-        ImageView v = new ImageView(this);
-
-        v.setImageDrawable(d);
-
-        parent.addView(
-            v,
-            new LinearLayout.LayoutParams(
-                dp(size),
-                dp(size)
-            )
-        );
-
-        return v;
-    }
-
-    LinearLayout card(
-        LinearLayout parent,
-        int orientation
-    ) {
-        LinearLayout c = new LinearLayout(this);
-
-        c.setOrientation(orientation);
-        c.setGravity(Gravity.CENTER_VERTICAL);
-
-        c.setPadding(
-            dp(16),
-            dp(14),
-            dp(16),
-            dp(14)
-        );
-
-        GradientDrawable g = new GradientDrawable();
-
-        g.setColor(0xFF1B1F2A);
-        g.setCornerRadius(dp(18));
-
-        c.setBackground(
-            new RippleDrawable(
-                ColorStateList.valueOf(0x33FFFFFF),
-                g,
-                null
-            )
-        );
-
-        LinearLayout.LayoutParams p =
-            new LinearLayout.LayoutParams(-1, -2);
-
-        p.setMargins(0, dp(12), 0, 0);
-
-        parent.addView(c, p);
-
-        return c;
-    }
-
-    void action(
-        LinearLayout row,
-        char type,
-        String label,
-        int color,
-        View.OnClickListener click
-    ) {
-        LinearLayout c = card(
-            row,
-            LinearLayout.HORIZONTAL
-        );
-
-        LinearLayout.LayoutParams p =
-            new LinearLayout.LayoutParams(0, -2, 1);
-
-        p.setMargins(
-            dp(4),
-            dp(12),
-            dp(4),
-            dp(12)
-        );
-
-        c.setLayoutParams(p);
-        c.setGravity(Gravity.CENTER);
-
-        icon(c, new Ico(type, color), 24);
-
-        text(c, "  " + label, 16, 0xFFFFFFFF);
-
-        c.setOnClickListener(click);
-    }
-
-    static void line(String s) {
-        synchronized (log) {
-            log.add(s);
-
-            if (log.size() > 12) {
-                log.poll();
+                vm.installed = true;
+                vm.state = "ready";
+                vm.statusText =
+                        "ОС установлена · следующий запуск будет с виртуального диска";
             }
+        }
+
+        refreshMachines();
+    }
+
+    private void buildHome() {
+        frame = new FrameLayout(this);
+        frame.setBackgroundColor(C_BG);
+
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+
+        content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(
+                dp(20),
+                dp(28),
+                dp(20),
+                dp(112)
+        );
+
+        scroll.addView(
+                content,
+                new FrameLayout.LayoutParams(-1, -1)
+        );
+
+        TextView title = text("WS Linux", 30, C_TEXT, true);
+        content.addView(title);
+
+        TextView subtitle = text(
+                "Виртуальные компьютеры · QEMU",
+                14,
+                C_MUTED,
+                false
+        );
+
+        addTop(content, subtitle, 3);
+
+        globalStatus = text(
+                "Выбери готовую ОС или подключи собственный ISO.",
+                12,
+                0xFFB7C7E8,
+                false
+        );
+
+        addTop(content, globalStatus, 18);
+
+        list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+
+        addTop(content, list, 16);
+
+        emptyText = text(
+                "Создайте VM в «+».\n\nЗдесь появятся ваши виртуальные компьютеры.",
+                16,
+                C_MUTED,
+                false
+        );
+
+        emptyText.setGravity(Gravity.CENTER);
+        emptyText.setLineSpacing(dp(5), 1f);
+
+        LinearLayout.LayoutParams emptyParams =
+                new LinearLayout.LayoutParams(-1, dp(360));
+
+        emptyParams.topMargin = dp(18);
+
+        list.addView(emptyText, emptyParams);
+
+        frame.addView(
+                scroll,
+                new FrameLayout.LayoutParams(-1, -1)
+        );
+
+        TextView fab = new TextView(this);
+
+        fab.setText("+");
+        fab.setTextSize(34);
+        fab.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
+        fab.setTextColor(Color.WHITE);
+        fab.setGravity(Gravity.CENTER);
+        fab.setElevation(dp(8));
+
+        GradientDrawable fabBg = new GradientDrawable();
+        fabBg.setShape(GradientDrawable.OVAL);
+        fabBg.setColor(C_ACCENT);
+
+        fab.setBackground(fabBg);
+        fab.setContentDescription("Создать виртуальную машину");
+
+        fab.setOnClickListener(v -> showCreateDialog());
+
+        FrameLayout.LayoutParams fabParams =
+                new FrameLayout.LayoutParams(
+                        dp(64),
+                        dp(64),
+                        Gravity.BOTTOM | Gravity.RIGHT
+                );
+
+        fabParams.setMargins(
+                0,
+                0,
+                dp(22),
+                dp(22)
+        );
+
+        frame.addView(fab, fabParams);
+
+        setContentView(frame);
+
+        refreshMachines();
+    }
+
+    private void showCreateDialog() {
+        ScrollView outer = new ScrollView(this);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), dp(12));
+
+        outer.addView(box);
+
+        TextView nameLabel = text(
+                "Название виртуальной машины",
+                13,
+                C_MUTED,
+                true
+        );
+
+        box.addView(nameLabel);
+
+        EditText name = new EditText(this);
+        name.setSingleLine(true);
+        name.setText("Linux VM " + (machines.size() + 1));
+        name.setHint("Например, Debian KDE");
+
+        box.addView(name, fullWidth());
+
+        addTop(
+                box,
+                text("Архитектура гостевой ОС", 13, C_MUTED, true),
+                14
+        );
+
+        Spinner arch = new Spinner(this);
+
+        String[] archChoices = {
+                "ARM64 — быстрее на телефоне",
+                "x86_64 — эмуляция ПК"
+        };
+
+        arch.setAdapter(
+                new ArrayAdapter<String>(
+                        this,
+                        android.R.layout.simple_spinner_dropdown_item,
+                        archChoices
+                )
+        );
+
+        box.addView(arch, fullWidth());
+
+        TextView ramLabel = text(
+                "Оперативная память: 2048 МБ",
+                13,
+                C_TEXT,
+                false
+        );
+
+        addTop(box, ramLabel, 14);
+
+        SeekBar ram = new SeekBar(this);
+        ram.setMax(6);
+        ram.setProgress(2);
+
+        box.addView(ram, fullWidth());
+
+        ram.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+
+            @Override
+            public void onProgressChanged(
+                    SeekBar s,
+                    int p,
+                    boolean user
+            ) {
+                ramLabel.setText(
+                        "Оперативная память: " +
+                        (1024 + p * 512) + " МБ"
+                );
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar s) { }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar s) { }
+        });
+
+        TextView cpuLabel = text(
+                "Ядра CPU: 2",
+                13,
+                C_TEXT,
+                false
+        );
+
+        addTop(box, cpuLabel, 10);
+
+        SeekBar cpu = new SeekBar(this);
+        cpu.setMax(3);
+        cpu.setProgress(1);
+
+        box.addView(cpu, fullWidth());
+
+        cpu.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+
+            @Override
+            public void onProgressChanged(
+                    SeekBar s,
+                    int p,
+                    boolean user
+            ) {
+                cpuLabel.setText("Ядра CPU: " + (p + 1));
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar s) { }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar s) { }
+        });
+
+        TextView diskLabel = text(
+                "Виртуальный диск: 32 ГБ",
+                13,
+                C_TEXT,
+                false
+        );
+
+        addTop(box, diskLabel, 10);
+
+        SeekBar disk = new SeekBar(this);
+        disk.setMax(5);
+        disk.setProgress(1);
+
+        box.addView(disk, fullWidth());
+
+        disk.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+
+            @Override
+            public void onProgressChanged(
+                    SeekBar s,
+                    int p,
+                    boolean user
+            ) {
+                diskLabel.setText(
+                        "Виртуальный диск: " +
+                        (24 + p * 8) + " ГБ"
+                );
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar s) { }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar s) { }
+        });
+
+        final String[] selectedOs = {null};
+
+        final TextView osInfo = text(
+                "ОС не выбрана",
+                12,
+                C_MUTED,
+                false
+        );
+
+        Button chooseOs = button("Выберите OS");
+
+        addTop(
+                box,
+                text("Операционная система", 13, C_MUTED, true),
+                16
+        );
+
+        addTop(box, chooseOs, 7);
+        addTop(box, osInfo, 6);
+
+        Button localIso = button("Загрузить ISO файл");
+        addTop(box, localIso, 12);
+
+        TextView localHint = text(
+                "Можно скачать готовый образ из каталога выше или выбрать ISO из памяти телефона.",
+                11,
+                C_MUTED,
+                false
+        );
+
+        addTop(box, localHint, 5);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Создать виртуальную машину")
+                .setView(outer)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Создать VM", null)
+                .create();
+
+        chooseOs.setOnClickListener(
+                v -> showOsCatalog(arch, selectedOs, osInfo)
+        );
+
+        localIso.setOnClickListener(v -> {
+            VM vm = buildVmDraft(
+                    name,
+                    arch,
+                    ram,
+                    cpu,
+                    disk,
+                    selectedOs[0]
+            );
+
+            pendingVm = vm;
+
+            dialog.dismiss();
+            openIsoPicker();
+        });
+
+        dialog.setOnShowListener(d ->
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                        .setOnClickListener(v -> {
+
+            if (selectedOs[0] == null) {
+                Toast.makeText(
+                        this,
+                        "Сначала выбери ОС или загрузи собственный ISO.",
+                        Toast.LENGTH_LONG
+                ).show();
+
+                return;
+            }
+
+            VM vm = buildVmDraft(
+                    name,
+                    arch,
+                    ram,
+                    cpu,
+                    disk,
+                    selectedOs[0]
+            );
+
+            Preset preset = presetFor(vm.osName, vm.arch);
+
+            if (preset == null) {
+                Toast.makeText(
+                        this,
+                        "Эта ОС пока недоступна для выбранной архитектуры.",
+                        Toast.LENGTH_LONG
+                ).show();
+
+                return;
+            }
+
+            vm.downloadUrl = preset.url;
+            vm.osName = preset.displayName;
+            vm.state = "queued";
+
+            vm.statusText =
+                    "Виртуальная машина создана. Подготовка установочного образа…";
+
+            dialog.dismiss();
+
+            addVmAndDownload(vm);
+        }));
+
+        dialog.show();
+
+        dialog.getWindow().setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        );
+    }
+
+    private void showOsCatalog(
+            Spinner arch,
+            String[] selectedOs,
+            TextView info
+    ) {
+        String[] names = {
+                "Debian 13",
+                "Ubuntu 26.04.1 Desktop",
+                "Arch Linux",
+                "Debian 13 + KDE Plasma"
+        };
+
+        String[] details = {
+                "Официальный Debian netinst. Во время установки нужен интернет.",
+                "Полноценный графический установщик Ubuntu Desktop.",
+                "Официальный установочный ISO Arch Linux (только x86_64).",
+                "KDE Live ISO для x86_64; на ARM64 — Debian netinst, KDE выбирается в установщике."
+        };
+
+        new AlertDialog.Builder(this)
+                .setTitle("Выберите OS")
+                .setItems(names, (d, which) -> {
+
+                    selectedOs[0] = names[which];
+
+                    if (which == 2 &&
+                            arch.getSelectedItemPosition() == 0) {
+
+                        arch.setSelection(1);
+
+                        Toast.makeText(
+                                this,
+                                "Для Arch Linux выбран x86_64 — так устроен официальный ISO.",
+                                Toast.LENGTH_LONG
+                        ).show();
+                    }
+
+                    info.setText(
+                            "Выбрано: " + names[which] +
+                            "\n" + details[which]
+                    );
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private VM buildVmDraft(
+            EditText name,
+            Spinner arch,
+            SeekBar ram,
+            SeekBar cpu,
+            SeekBar disk,
+            String osName
+    ) {
+        VM vm = new VM();
+
+        vm.id = UUID.randomUUID().toString();
+
+        String entered = name.getText().toString().trim();
+
+        vm.name = entered.isEmpty() ? "Linux VM" : entered;
+
+        vm.arch = arch.getSelectedItemPosition() == 0
+                ? "aarch64"
+                : "x86_64";
+
+        vm.ram = 1024 + ram.getProgress() * 512;
+        vm.cores = cpu.getProgress() + 1;
+        vm.disk = 24 + disk.getProgress() * 8;
+
+        vm.osName = osName == null ? "Своя ISO" : osName;
+
+        return vm;
+    }
+
+    private static class Preset {
+        final String displayName;
+        final String url;
+
+        Preset(String name, String url) {
+            this.displayName = name;
+            this.url = url;
         }
     }
 
-    void start(String[] os) {
-        if (busy) {
+    private Preset presetFor(String osName, String arch) {
+        boolean arm = "aarch64".equals(arch);
+
+        if (osName == null) return null;
+
+        if (osName.startsWith("Debian 13 + KDE")) {
+            if (arm) {
+                return new Preset(
+                        "Debian 13 + KDE Plasma (ARM64 · выбрать KDE при установке)",
+                        "https://cdimage.debian.org/debian-cd/current/arm64/iso-cd/debian-13.8.0-arm64-netinst.iso"
+                );
+            }
+
+            return new Preset(
+                    "Debian 13 + KDE Plasma",
+                    "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-kde.iso"
+            );
+        }
+
+        if (osName.startsWith("Debian 13")) {
+            return arm
+                    ? new Preset(
+                            "Debian 13 ARM64",
+                            "https://cdimage.debian.org/debian-cd/current/arm64/iso-cd/debian-13.8.0-arm64-netinst.iso"
+                    )
+                    : new Preset(
+                            "Debian 13 x86_64",
+                            "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/debian-13.8.0-amd64-netinst.iso"
+                    );
+        }
+
+        if (osName.startsWith("Ubuntu")) {
+            return arm
+                    ? new Preset(
+                            "Ubuntu 26.04.1 Desktop ARM64",
+                            "https://cdimage.ubuntu.com/ubuntu/releases/26.04.1/release/ubuntu-26.04.1-desktop-arm64.iso"
+                    )
+                    : new Preset(
+                            "Ubuntu 26.04.1 Desktop x86_64",
+                            "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-desktop-amd64.iso"
+                    );
+        }
+
+        if (osName.startsWith("Arch Linux")) {
+            if (arm) return null;
+
+            return new Preset(
+                    "Arch Linux x86_64",
+                    "https://geo.mirror.pkgbuild.com/iso/2026.12.01/archlinux-2026.12.01-x86_64.iso"
+            );
+        }
+
+        return null;
+    }
+
+    private void openIsoPicker() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+
+        i.setType("*/*");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+
+        i.putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                new String[]{
+                        "application/x-iso9660-image",
+                        "application/octet-stream",
+                        "application/x-cd-image"
+                }
+        );
+
+        startActivityForResult(i, PICK_ISO);
+    }
+
+    @Override
+    protected void onActivityResult(
+            int requestCode,
+            int resultCode,
+            Intent data
+    ) {
+        super.onActivityResult(requestCode, resultCode, data);
+
+        if (requestCode != PICK_ISO) return;
+
+        if (resultCode != RESULT_OK ||
+                data == null ||
+                data.getData() == null) {
+
+            pendingVm = null;
+
             Toast.makeText(
-                this,
-                "Уже запущено: нажми «Экран» или «Стоп»",
-                Toast.LENGTH_SHORT
+                    this,
+                    "Выбор ISO отменён.",
+                    Toast.LENGTH_SHORT
             ).show();
 
             return;
         }
 
-        busy = true;
-        ready = live = stopped = false;
-        progress = -1;
+        if (pendingVm == null) return;
 
-        since = SystemClock.elapsedRealtime();
+        Uri uri = data.getData();
 
-        synchronized (log) {
-            log.clear();
+        VM vm = pendingVm;
+        pendingVm = null;
+
+        try {
+            getContentResolver().takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+            );
+        } catch (Exception ignored) { }
+
+        vm.osName = "Своя ISO · " + displayName(uri);
+        vm.state = "importing";
+        vm.statusText = "Импортирую установочный образ из памяти телефона…";
+        vm.sourceUri = uri.toString();
+
+        if (!machines.contains(vm)) {
+            machines.add(vm);
         }
 
-        File dir = dir(os);
+        saveMachines();
+        refreshMachines();
 
-        new Thread(() -> {
-            try {
-                File bin = new File(
-                    getFilesDir(),
-                    "bin"
-                );
-
-                bin.mkdirs();
-
-                for (String f : new String[]{
-                    "proot",
-                    "loader",
-                    "libtalloc.so.2",
-                    "libandroid-shmem.so"
-                }) {
-                    asset(f, new File(bin, f));
-                }
-
-                if (!new File(dir, ".ok").exists()) {
-                    install(dir, os[2]);
-                }
-
-                run(dir);
-
-            } catch (Exception e) {
-                status = stopped
-                    ? "Остановлено"
-                    : "Ошибка: " + e + "\nНажми ещё раз";
-            }
-
-            proc = null;
-            busy = live = false;
-
-        }).start();
+        importIso(vm, uri);
     }
 
-    void remove(String[] os) {
-        File dir = dir(os);
+    private void addVmAndDownload(VM vm) {
+        machines.add(vm);
 
-        if (busy || !dir.exists()) {
+        vm.state = "queued";
+        vm.statusText = "VM создана · готовлю виртуальный диск…";
+
+        saveMachines();
+        refreshMachines();
+
+        startPresetDownload(vm);
+    }
+
+    private void startPresetDownload(VM vm) {
+        AtomicBoolean cancel = new AtomicBoolean(false);
+        downloadJobs.put(vm.id, cancel);
+
+        vm.state = "downloading";
+        vm.progress = 0;
+        vm.downloaded = 0;
+        vm.totalBytes = -1;
+
+        vm.statusText = "Скачивание установочного образа ОС…";
+
+        saveMachines();
+        refreshMachines();
+
+        new Thread(() -> {
+
+            File part = null;
+            HttpURLConnection connection = null;
+
+            try {
+                File dir = vmDir(vm);
+
+                if (!dir.exists() && !dir.mkdirs()) {
+                    throw new IOException("Не удалось создать каталог VM");
+                }
+
+                ensureDisk(vm);
+
+                part = new File(dir, "installer.iso.part");
+
+                if (part.exists()) part.delete();
+
+                URL url = new URL(vm.downloadUrl);
+
+                connection = (HttpURLConnection) url.openConnection();
+
+                connection.setInstanceFollowRedirects(true);
+                connection.setConnectTimeout(30000);
+                connection.setReadTimeout(60000);
+
+                connection.setRequestProperty(
+                        "User-Agent",
+                        "WS-Linux-VM/2.1 Android"
+                );
+
+                connection.connect();
+
+                int code = connection.getResponseCode();
+
+                if (code < 200 || code >= 300) {
+                    throw new IOException("Сервер ответил HTTP " + code);
+                }
+
+                long total = connection.getContentLengthLong();
+
+                postDownloadProgress(
+                        vm,
+                        0,
+                        total,
+                        "Подключено к серверу · скачивание ISO…",
+                        false
+                );
+
+                long downloaded = 0;
+                long lastUiBytes = 0;
+                long lastUiTime = System.currentTimeMillis();
+
+                try (
+                        InputStream in = new BufferedInputStream(
+                                connection.getInputStream()
+                        );
+
+                        OutputStream out = new BufferedOutputStream(
+                                new FileOutputStream(part)
+                        )
+                ) {
+                    byte[] buffer = new byte[256 * 1024];
+                    int count;
+
+                    while ((count = in.read(buffer)) != -1) {
+
+                        if (cancel.get()) {
+                            throw new DownloadCancelledException();
+                        }
+
+                        out.write(buffer, 0, count);
+                        downloaded += count;
+
+                        long now = System.currentTimeMillis();
+
+                        boolean percentChanged =
+                                total > 0 &&
+                                downloaded * 100L / total >
+                                lastUiBytes * 100L / Math.max(1L, total);
+
+                        if (percentChanged ||
+                                downloaded - lastUiBytes >= 4L * 1024L * 1024L ||
+                                now - lastUiTime >= 1200) {
+
+                            String message = total > 0
+                                    ? "Скачивание ISO · " +
+                                      (downloaded * 100L / total) + "% · " +
+                                      formatBytes(downloaded) + " / " +
+                                      formatBytes(total)
+                                    : "Скачивание ISO · " +
+                                      formatBytes(downloaded);
+
+                            postDownloadProgress(
+                                    vm,
+                                    downloaded,
+                                    total,
+                                    message,
+                                    false
+                            );
+
+                            lastUiBytes = downloaded;
+                            lastUiTime = now;
+                        }
+                    }
+
+                    out.flush();
+                }
+
+                if (cancel.get()) {
+                    throw new DownloadCancelledException();
+                }
+
+                if (part.length() < 16L * 1024L * 1024L) {
+                    throw new IOException(
+                            "Скачанный файл слишком маленький — сервер мог вернуть страницу ошибки."
+                    );
+                }
+
+                if (total > 0 && part.length() != total) {
+                    throw new IOException(
+                            "Размер ISO не совпал с размером, сообщённым сервером."
+                    );
+                }
+
+                File iso = new File(dir, "installer.iso");
+
+                if (iso.exists() && !iso.delete()) {
+                    throw new IOException("Не удалось заменить старый ISO");
+                }
+
+                if (!part.renameTo(iso)) {
+                    throw new IOException("Не удалось сохранить ISO файл");
+                }
+
+                vm.iso = iso.getAbsolutePath();
+                vm.state = "ready";
+                vm.progress = 100;
+                vm.downloaded = iso.length();
+                vm.totalBytes = iso.length();
+
+                vm.statusText =
+                        "Установочный образ скачан · " +
+                        formatBytes(iso.length()) +
+                        " · готово к установке";
+
+                saveMachines();
+                handler.post(this::refreshMachines);
+
+            } catch (DownloadCancelledException e) {
+
+                if (part != null) part.delete();
+
+                vm.state = "error";
+                vm.statusText =
+                        "Загрузка отменена. Нажми «Повторить», чтобы продолжить с начала.";
+
+                saveMachines();
+                handler.post(this::refreshMachines);
+
+            } catch (Exception e) {
+
+                if (part != null) part.delete();
+
+                vm.state = "error";
+                vm.statusText = "Ошибка загрузки ISO: " + safeMessage(e);
+
+                saveMachines();
+
+                handler.post(() -> {
+                    setGlobalStatus(
+                            "Не удалось скачать " + vm.osName +
+                            ". Проверь интернет или попробуй ещё раз."
+                    );
+
+                    refreshMachines();
+                });
+
+            } finally {
+
+                if (connection != null) connection.disconnect();
+
+                downloadJobs.remove(vm.id);
+            }
+
+        }, "WSVM-ISO-Download").start();
+    }
+
+    private static class DownloadCancelledException
+            extends IOException { }
+
+    private void postDownloadProgress(
+            VM vm,
+            long downloaded,
+            long total,
+            String message,
+            boolean finalUpdate
+    ) {
+        handler.post(() -> {
+
+            if (!machines.contains(vm)) return;
+
+            vm.downloaded = downloaded;
+            vm.totalBytes = total;
+
+            vm.progress = total > 0
+                    ? (int) Math.min(99, downloaded * 100L / total)
+                    : -1;
+
+            vm.statusText = message;
+
+            if (finalUpdate) {
+                vm.progress = 100;
+            }
+
+            refreshMachines();
+        });
+    }
+
+    private void importIso(VM vm, Uri uri) {
+        new Thread(() -> {
+
+            File part = null;
+
+            try {
+                File dir = vmDir(vm);
+
+                if (!dir.exists() && !dir.mkdirs()) {
+                    throw new IOException("Не удалось создать каталог VM");
+                }
+
+                part = new File(dir, "installer.iso.part");
+
+                if (part.exists()) part.delete();
+
+                long total = querySize(uri);
+                long copied = 0;
+
+                InputStream source =
+                        getContentResolver().openInputStream(uri);
+
+                if (source == null) {
+                    throw new IOException("Не удалось открыть выбранный файл");
+                }
+
+                try (
+                        InputStream in = new BufferedInputStream(source);
+
+                        OutputStream out = new BufferedOutputStream(
+                                new FileOutputStream(part)
+                        )
+                ) {
+                    byte[] buffer = new byte[256 * 1024];
+                    int count;
+                    long lastUi = 0;
+
+                    while ((count = in.read(buffer)) != -1) {
+
+                        out.write(buffer, 0, count);
+                        copied += count;
+
+                        if (copied - lastUi >= 4L * 1024L * 1024L) {
+
+                            final long done = copied;
+
+                            handler.post(() -> {
+
+                                vm.downloaded = done;
+                                vm.totalBytes = total;
+
+                                vm.progress = total > 0
+                                        ? (int) Math.min(
+                                                99,
+                                                done * 100L / total
+                                          )
+                                        : -1;
+
+                                vm.statusText = total > 0
+                                        ? "Импорт ISO · " +
+                                          (done * 100L / total) + "% · " +
+                                          formatBytes(done) + " / " +
+                                          formatBytes(total)
+                                        : "Импорт ISO · " +
+                                          formatBytes(done);
+
+                                refreshMachines();
+                            });
+
+                            lastUi = copied;
+                        }
+                    }
+
+                    out.flush();
+                }
+
+                if (part.length() < 16L * 1024L * 1024L) {
+                    throw new IOException(
+                            "Файл слишком маленький для установочного ISO"
+                    );
+                }
+
+                File iso = new File(dir, "installer.iso");
+
+                if (iso.exists() && !iso.delete()) {
+                    throw new IOException("Не удалось заменить предыдущий ISO");
+                }
+
+                if (!part.renameTo(iso)) {
+                    throw new IOException("Не удалось сохранить ISO");
+                }
+
+                ensureDisk(vm);
+
+                vm.iso = iso.getAbsolutePath();
+                vm.sourceUri = "";
+                vm.state = "ready";
+                vm.progress = 100;
+                vm.downloaded = iso.length();
+                vm.totalBytes = iso.length();
+
+                vm.statusText =
+                        "ISO импортирован · " +
+                        formatBytes(iso.length()) +
+                        " · готово к установке";
+
+                saveMachines();
+                handler.post(this::refreshMachines);
+
+            } catch (Exception e) {
+
+                if (part != null) part.delete();
+
+                vm.state = "error";
+                vm.sourceUri = "";
+
+                vm.statusText =
+                        "Ошибка импорта ISO: " +
+                        safeMessage(e) +
+                        ". Можно выбрать файл заново.";
+
+                saveMachines();
+                handler.post(this::refreshMachines);
+            }
+
+        }, "WSVM-ISO-Import").start();
+    }
+
+    private long querySize(Uri uri) {
+        try (
+                Cursor c = getContentResolver().query(
+                        uri,
+                        new String[]{OpenableColumns.SIZE},
+                        null,
+                        null,
+                        null
+                )
+        ) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                return c.getLong(0);
+            }
+        } catch (Exception ignored) { }
+
+        return -1;
+    }
+
+    private String displayName(Uri uri) {
+        try (
+                Cursor c = getContentResolver().query(
+                        uri,
+                        new String[]{OpenableColumns.DISPLAY_NAME},
+                        null,
+                        null,
+                        null
+                )
+        ) {
+            if (c != null && c.moveToFirst()) {
+                return c.getString(0);
+            }
+        } catch (Exception ignored) { }
+
+        String last = uri.getLastPathSegment();
+
+        return last == null ? "ISO" : last;
+    }
+
+    private void refreshMachines() {
+        if (list == null) return;
+
+        int oldScroll = scroll == null ? 0 : scroll.getScrollY();
+
+        list.removeAllViews();
+
+        if (machines.isEmpty()) {
+
+            emptyText.setVisibility(View.VISIBLE);
+
+            list.addView(
+                    emptyText,
+                    new LinearLayout.LayoutParams(-1, dp(360))
+            );
+
+        } else {
+
+            emptyText.setVisibility(View.GONE);
+
+            for (VM vm : new ArrayList<>(machines)) {
+                addVmCard(vm);
+            }
+        }
+
+        if (scroll != null) {
+            scroll.post(() -> scroll.scrollTo(0, oldScroll));
+        }
+    }
+
+    private void addVmCard(VM vm) {
+        LinearLayout card = card();
+
+        LinearLayout.LayoutParams cardParams =
+                new LinearLayout.LayoutParams(-1, -2);
+
+        cardParams.bottomMargin = dp(12);
+
+        list.addView(card, cardParams);
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        card.addView(titleRow);
+
+        TextView name = text(vm.name, 18, C_TEXT, true);
+
+        titleRow.addView(
+                name,
+                new LinearLayout.LayoutParams(0, -2, 1)
+        );
+
+        TextView archTag = text(
+                vm.arch.equals("aarch64") ? "ARM64" : "x86_64",
+                11,
+                C_ACCENT,
+                true
+        );
+
+        titleRow.addView(archTag);
+
+        TextView os = text(vm.osName, 12, C_MUTED, false);
+        addTop(card, os, 5);
+
+        TextView meta = text(
+                vm.ram + " МБ RAM · " +
+                vm.cores + " CPU · диск " +
+                vm.disk + " ГБ",
+                12,
+                C_MUTED,
+                false
+        );
+
+        addTop(card, meta, 4);
+
+        int statusColor =
+                vm.state.equals("ready") || vm.installed
+                        ? C_GREEN
+                        : vm.state.equals("error")
+                                ? C_RED
+                                : C_ORANGE;
+
+        TextView status = text(
+                vm.statusText,
+                12,
+                statusColor,
+                false
+        );
+
+        status.setLineSpacing(dp(2), 1f);
+
+        addTop(card, status, 10);
+
+        if (vm.state.equals("downloading") ||
+                vm.state.equals("importing")) {
+
+            ProgressBar progress = new ProgressBar(
+                    this,
+                    null,
+                    android.R.attr.progressBarStyleHorizontal
+            );
+
+            progress.setMax(100);
+            progress.setIndeterminate(vm.progress < 0);
+
+            if (vm.progress >= 0) {
+                progress.setProgress(vm.progress);
+            }
+
+            addTop(card, progress, 7);
+
+        } else if (vm.state.equals("ready") || vm.installed) {
+
+            ProgressBar progress = new ProgressBar(
+                    this,
+                    null,
+                    android.R.attr.progressBarStyleHorizontal
+            );
+
+            progress.setMax(100);
+            progress.setProgress(100);
+
+            addTop(card, progress, 7);
+        }
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+
+        addTop(card, actions, 12);
+
+        Button action = button(actionLabel(vm));
+
+        actions.addView(
+                action,
+                new LinearLayout.LayoutParams(0, dp(46), 1)
+        );
+
+        action.setEnabled(
+                !vm.state.equals("downloading") &&
+                !vm.state.equals("importing") &&
+                !preparing
+        );
+
+        action.setOnClickListener(v -> handleVmAction(vm));
+
+        Button delete = button("Удалить");
+
+        LinearLayout.LayoutParams deleteParams =
+                new LinearLayout.LayoutParams(dp(94), dp(46));
+
+        deleteParams.leftMargin = dp(7);
+
+        actions.addView(delete, deleteParams);
+
+        delete.setOnClickListener(v -> deleteVm(vm));
+
+        if (vm.state.equals("downloading")) {
+
+            Button cancel = button("Отмена");
+
+            LinearLayout.LayoutParams cancelParams =
+                    new LinearLayout.LayoutParams(dp(90), dp(46));
+
+            cancelParams.leftMargin = dp(7);
+
+            actions.addView(cancel, cancelParams);
+
+            cancel.setOnClickListener(v -> cancelDownload(vm));
+        }
+    }
+
+    private String actionLabel(VM vm) {
+        if (vm.installed) return "▶ Запустить";
+
+        if (vm.state.equals("ready")) {
+            return "▶ Установить ОС";
+        }
+
+        if (vm.state.equals("error")) {
+            return vm.downloadUrl.isEmpty()
+                    ? "Выбрать ISO"
+                    : "Повторить";
+        }
+
+        if (vm.state.equals("downloading")) {
+            return "Скачивается…";
+        }
+
+        if (vm.state.equals("importing")) {
+            return "Импорт…";
+        }
+
+        return "Подготовка…";
+    }
+
+    private void handleVmAction(VM vm) {
+        if (vm.installed || vm.state.equals("ready")) {
+
+            launchVm(vm);
+
+        } else if (vm.state.equals("error")) {
+
+            if (!vm.downloadUrl.isEmpty()) {
+
+                startPresetDownload(vm);
+
+            } else {
+
+                pendingVm = vm;
+                openIsoPicker();
+            }
+        }
+    }
+
+    private void cancelDownload(VM vm) {
+        AtomicBoolean cancel = downloadJobs.get(vm.id);
+
+        if (cancel != null) {
+            cancel.set(true);
+        }
+    }
+
+    private void deleteVm(VM vm) {
+        new AlertDialog.Builder(this)
+                .setMessage(
+                        "Удалить VM «" + vm.name +
+                        "» вместе с виртуальным диском и ISO?"
+                )
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить", (d, w) -> {
+
+                    cancelDownload(vm);
+
+                    machines.remove(vm);
+
+                    getSharedPreferences("vm-state", 0)
+                            .edit()
+                            .remove(vm.id)
+                            .apply();
+
+                    saveMachines();
+                    refreshMachines();
+
+                    new Thread(() -> deleteTree(vmDir(vm))).start();
+                })
+                .show();
+    }
+
+    private void launchVm(VM vm) {
+        if (preparing) return;
+
+        if (!vm.installed &&
+                (vm.iso == null ||
+                 vm.iso.isEmpty() ||
+                 !new File(vm.iso).exists())) {
+
+            Toast.makeText(
+                    this,
+                    "Установочный ISO ещё не готов.",
+                    Toast.LENGTH_LONG
+            ).show();
+
             return;
         }
 
-        new AlertDialog.Builder(this)
-            .setMessage(
-                "Удалить " + os[0] + " со всеми файлами?"
-            )
-            .setPositiveButton("Да", (d, w) -> {
-                busy = true;
-                progress = -1;
+        preparing = true;
 
-                since = SystemClock.elapsedRealtime();
-                status = "Удаляю…";
-
-                new Thread(() -> {
-                    try {
-                        wipe(dir);
-                        status = "Удалено";
-                    } catch (Exception e) {
-                        status = e.toString();
-                    }
-
-                    busy = false;
-
-                }).start();
-            })
-            .setNegativeButton("Нет", null)
-            .show();
-    }
-
-    void asset(String name, File to) throws IOException {
-        to.delete();
-
-        try (
-            InputStream in = getAssets().open(name)
-        ) {
-            Files.copy(in, to.toPath());
-        }
-
-        to.setExecutable(true);
-    }
-
-    void write(File f, String s) throws IOException {
-        f.getParentFile().mkdirs();
-        f.delete();
-
-        Files.write(
-            f.toPath(),
-            s.getBytes("UTF-8")
+        setGlobalStatus(
+                "Подготавливаю QEMU и UEFI для «" +
+                vm.name + "»…"
         );
-    }
 
-    void wipe(File d) throws Exception {
-        new ProcessBuilder(
-            "sh",
-            "-c",
-            "chmod -R u+rwX \"$0\"; rm -rf \"$0\"",
-            d.getPath()
-        ).start().waitFor();
-    }
+        refreshMachines();
 
-    void download(String url, File f) throws Exception {
-        for (int attempt = 1; ; attempt++) {
+        new Thread(() -> {
+
             try {
-                long have = f.length();
 
-                HttpURLConnection c =
-                    (HttpURLConnection) new URL(url)
-                        .openConnection();
+                boolean arm64Host = false;
 
-                c.setConnectTimeout(20000);
-                c.setReadTimeout(30000);
+                for (String abi : Build.SUPPORTED_ABIS) {
+                    if ("arm64-v8a".equals(abi)) {
+                        arm64Host = true;
+                    }
+                }
 
-                if (have > 0) {
-                    c.setRequestProperty(
-                        "Range",
-                        "bytes=" + have + "-"
+                if (!arm64Host) {
+                    throw new IOException(
+                            "Эта версия WS Linux VM собрана для 64-битного ARM Android-устройства."
                     );
                 }
 
-                int code = c.getResponseCode();
+                File prefix = new File(getFilesDir(), "qemu-prefix");
 
-                if (code == 416) {
-                    return;
-                }
+                File engineMarker = new File(prefix, ".ready");
 
-                if (code != 200 && code != 206) {
-                    throw new IOException("HTTP " + code);
-                }
+                if (!engineMarker.exists()) {
 
-                boolean resume = code == 206;
+                    deleteTree(prefix);
 
-                if (!resume) {
-                    have = 0;
-                }
+                    copyAssetTree("qemu-prefix", prefix);
 
-                long total =
-                    have + c.getContentLengthLong();
-
-                long done = have;
-
-                try (
-                    InputStream in = c.getInputStream();
-                    OutputStream o = new FileOutputStream(f, resume)
-                ) {
-                    byte[] buf = new byte[65536];
-
-                    for (int k; (k = in.read(buf)) > 0; ) {
-                        if (stopped) {
-                            throw new InterruptedException();
-                        }
-
-                        o.write(buf, 0, k);
-                        done += k;
-
-                        if (total > 0) {
-                            progress = (int) (
-                                done * 100 / total
-                            );
-                        }
-
-                        status =
-                            "Шаг 1/3 · Скачиваю: "
-                            + done / 1000000
-                            + " МБ";
+                    if (!engineMarker.createNewFile()) {
+                        throw new IOException("Не удалось записать маркер QEMU");
                     }
                 }
 
-                if (done < total) {
-                    throw new IOException("обрыв");
+                File firmwareDir = new File(getFilesDir(), "firmware");
+
+                File firmwareMarker = new File(firmwareDir, ".ready");
+
+                if (!firmwareMarker.exists()) {
+
+                    deleteTree(firmwareDir);
+
+                    copyAssetTree("firmware", firmwareDir);
+
+                    if (!firmwareMarker.createNewFile()) {
+                        throw new IOException("Не удалось записать маркер UEFI");
+                    }
                 }
 
-                return;
-
-            } catch (IOException e) {
-                if (attempt == 5) {
-                    throw e;
-                }
-
-                status = "Сеть пропала, повторяю…";
-                Thread.sleep(3000);
-            }
-        }
-    }
-
-    void install(File dir, String key) throws Exception {
-        status = "Шаг 1/3 · Ищу образ…";
-
-        String path = null;
-
-        try (
-            BufferedReader r = new BufferedReader(
-                new InputStreamReader(
-                    new URL(
-                        HOST + "/meta/1.0/index-system"
-                    ).openStream()
-                )
-            )
-        ) {
-            for (
-                String s;
-                (s = r.readLine()) != null;
-            ) {
-                if (
-                    s.startsWith(key + ";arm64;default;")
-                ) {
-                    path = s.split(";")[5];
-                }
-            }
-        }
-
-        if (path == null) {
-            throw new IOException("образ не найден");
-        }
-
-        File tmp = new File(
-            getCacheDir(),
-            dir.getName() + path.hashCode() + ".xz"
-        );
-
-        download(
-            HOST + path.replaceAll("/$", "")
-                + "/rootfs.tar.xz",
-            tmp
-        );
-
-        progress = -1;
-        status = "Шаг 2/3 · Очищаю старые файлы…";
-
-        wipe(dir);
-        dir.mkdirs();
-
-        try {
-            extract(tmp, dir);
-        } catch (Exception e) {
-            if (!stopped) {
-                tmp.delete();
-            }
-
-            throw e;
-        }
-
-        tmp.delete();
-
-        if (!new File(dir, "etc/passwd").exists()) {
-            throw new IOException("распаковка не удалась");
-        }
-
-        new File(dir, ".ok").createNewFile();
-    }
-
-    void extract(File tmp, File dir) throws Exception {
-        long size = tmp.length();
-
-        List<TarArchiveEntry> links =
-            new ArrayList<>();
-
-        byte[] buf = new byte[65536];
-
-        int count = 0;
-
-        try (
-            FileInputStream raw = new FileInputStream(tmp);
-            TarArchiveInputStream tar =
-                new TarArchiveInputStream(
-                    new XZInputStream(
-                        new BufferedInputStream(raw, 65536)
-                    )
-                )
-        ) {
-            for (
-                TarArchiveEntry e;
-                (e = tar.getNextTarEntry()) != null;
-            ) {
-                if (stopped) {
-                    throw new InterruptedException();
-                }
-
-                String name = e.getName();
-
-                if (
-                    name.contains("..")
-                    || name.startsWith("dev/")
-                    || name.startsWith("./dev/")
-                ) {
-                    continue;
-                }
-
-                File f = new File(dir, name);
-
-                progress = (int) (
-                    raw.getChannel().position() * 100 / size
+                File qemu = new File(
+                        prefix,
+                        "bin/" +
+                        (vm.arch.equals("aarch64")
+                                ? "qemu-system-aarch64"
+                                : "qemu-system-x86_64")
                 );
 
-                status =
-                    "Шаг 2/3 · Распаковываю: "
-                    + progress
-                    + "% ("
-                    + ++count
-                    + " файлов)";
-
-                if (e.isDirectory()) {
-                    f.mkdirs();
-
-                    Os.chmod(
-                        f.getPath(),
-                        (e.getMode() & 07777) | 0700
+                if (!qemu.exists()) {
+                    throw new IOException(
+                            "В APK нет QEMU для " +
+                            vm.arch +
+                            ". Пересобери проект через GitHub Actions."
                     );
-
-                    continue;
                 }
 
-                f.getParentFile().mkdirs();
-                f.delete();
+                qemu.setExecutable(true, false);
 
-                if (e.isSymbolicLink()) {
-                    Os.symlink(
-                        e.getLinkName(),
-                        f.getPath()
+                File firmwareTemplate = new File(
+                        getFilesDir(),
+                        "firmware/" +
+                        (vm.arch.equals("aarch64") ? "AAVMF" : "OVMF") +
+                        "_CODE.fd"
+                );
+
+                if (!firmwareTemplate.exists()) {
+                    throw new IOException(
+                            "Не найден UEFI firmware для " + vm.arch
                     );
+                }
 
-                } else if (e.isLink()) {
-                    links.add(e);
+                File vmFolder = vmDir(vm);
 
-                } else if (e.isFile()) {
-                    try (
-                        OutputStream o = new FileOutputStream(f)
-                    ) {
-                        for (
-                            int k;
-                            (k = tar.read(buf)) > 0;
-                        ) {
-                            o.write(buf, 0, k);
+                if (!vmFolder.exists() && !vmFolder.mkdirs()) {
+                    throw new IOException("Не удалось открыть каталог VM");
+                }
+
+                File firmware = new File(vmFolder, "uefi-code.fd");
+                File vars = new File(vmFolder, "uefi-vars.fd");
+
+                if (vm.arch.equals("aarch64")) {
+
+                    if (!firmware.exists()) {
+                        createPflashFromTemplate(
+                                firmwareTemplate,
+                                firmware,
+                                64L * 1024L * 1024L
+                        );
+                    }
+
+                    if (!vars.exists()) {
+                        try (RandomAccessFile raf =
+                                new RandomAccessFile(vars, "rw")) {
+
+                            raf.setLength(64L * 1024L * 1024L);
                         }
                     }
 
-                    Os.chmod(
-                        f.getPath(),
-                        (e.getMode() & 07777) | 0600
+                } else {
+
+                    File varsTemplate = new File(
+                            getFilesDir(),
+                            "firmware/OVMF_VARS.fd"
                     );
+
+                    if (!varsTemplate.exists()) {
+                        throw new IOException(
+                                "Не найден UEFI NVRAM template для x86_64"
+                        );
+                    }
+
+                    if (!firmware.exists()) {
+                        copyFile(firmwareTemplate, firmware);
+                    }
+
+                    if (!vars.exists()) {
+                        copyFile(varsTemplate, vars);
+                    }
                 }
+
+                File disk = new File(vmFolder, "disk.raw");
+
+                if (!disk.exists()) {
+                    ensureDisk(vm);
+                }
+
+                Intent intent = new Intent(this, VmActivity.class);
+
+                intent.putExtra("qemu", qemu.getAbsolutePath());
+                intent.putExtra("prefix", prefix.getAbsolutePath());
+                intent.putExtra("firmware", firmware.getAbsolutePath());
+                intent.putExtra("vars", vars.getAbsolutePath());
+                intent.putExtra("disk", disk.getAbsolutePath());
+
+                intent.putExtra(
+                        "iso",
+                        vm.installed ? "" : vm.iso
+                );
+
+                intent.putExtra("arch", vm.arch);
+                intent.putExtra("ram", vm.ram);
+                intent.putExtra("cores", vm.cores);
+                intent.putExtra("name", vm.name);
+                intent.putExtra("vmId", vm.id);
+
+                intent.putExtra(
+                        "kvm",
+                        new File("/dev/kvm").canRead() &&
+                        new File("/dev/kvm").canWrite()
+                );
+
+                handler.post(() -> {
+
+                    preparing = false;
+
+                    setGlobalStatus(
+                            "Запускаю «" + vm.name + "»…"
+                    );
+
+                    refreshMachines();
+
+                    startActivity(intent);
+                });
+
+            } catch (Exception e) {
+
+                handler.post(() -> {
+
+                    preparing = false;
+
+                    setGlobalStatus(
+                            "Не удалось подготовить QEMU: " +
+                            safeMessage(e)
+                    );
+
+                    refreshMachines();
+                });
             }
+
+        }, "WSVM-Prepare").start();
+    }
+
+    private void ensureDisk(VM vm) throws IOException {
+        File dir = vmDir(vm);
+
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IOException(
+                    "Не удалось создать каталог виртуального диска"
+            );
         }
 
-        // Android запрещает жёсткие ссылки, поэтому копируем.
-        for (TarArchiveEntry e : links) {
-            File to = new File(dir, e.getName());
+        File disk = new File(dir, "disk.raw");
 
-            Files.copy(
-                new File(dir, e.getLinkName()).toPath(),
-                to.toPath(),
-                StandardCopyOption.REPLACE_EXISTING
-            );
+        long required =
+                (long) vm.disk * 1024L * 1024L * 1024L;
 
-            Os.chmod(
-                to.getPath(),
-                (e.getMode() & 07777) | 0600
-            );
+        try (RandomAccessFile raf =
+                new RandomAccessFile(disk, "rw")) {
+
+            if (raf.length() < required) {
+                raf.setLength(required);
+            }
         }
     }
 
-    void run(File dir) throws Exception {
-        progress = -1;
-        status = "Шаг 3/3 · Настраиваю, в первый раз долго…";
+    private void loadMachines() {
+        machines.clear();
 
-        StringBuilder dns = new StringBuilder();
+        String raw = getPreferences(0).getString("vms", "[]");
 
-        ConnectivityManager cm =
-            (ConnectivityManager) getSystemService(
-                CONNECTIVITY_SERVICE
-            );
+        try {
+            JSONArray array = new JSONArray(raw);
 
-        LinkProperties net =
-            cm.getLinkProperties(cm.getActiveNetwork());
+            for (int i = 0; i < array.length(); i++) {
 
-        if (net != null) {
-            for (InetAddress a : net.getDnsServers()) {
-                if (a instanceof Inet4Address) {
-                    dns.append(
-                        "nameserver "
-                        + a.getHostAddress()
-                        + "\n"
+                VM vm = VM.fromJson(array.getJSONObject(i));
+
+                vm.installed =
+                        vm.installed ||
+                        getSharedPreferences("vm-state", 0)
+                                .getBoolean(vm.id, false);
+
+                if (vm.installed) {
+                    vm.state = "ready";
+                    vm.statusText =
+                            "ОС установлена · следующий запуск будет с виртуального диска";
+                }
+
+                if (vm.state.equals("downloading")) {
+
+                    vm.state = "error";
+                    vm.progress = 0;
+
+                    vm.statusText =
+                            "Загрузка прервалась. Нажми «Повторить», чтобы скачать ISO заново.";
+
+                    File part = new File(
+                            vmDir(vm),
+                            "installer.iso.part"
                     );
+
+                    if (part.exists()) {
+                        part.delete();
+                    }
+
+                } else if (vm.state.equals("importing")) {
+
+                    vm.state = "error";
+                    vm.progress = 0;
+
+                    vm.statusText =
+                            "Импорт был прерван. Выбери ISO файл заново.";
+
+                    vm.sourceUri = "";
+                }
+
+                machines.add(vm);
+            }
+
+        } catch (Exception ignored) { }
+    }
+
+    private void saveMachines() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post(this::saveMachines);
+            return;
+        }
+
+        try {
+
+            JSONArray array = new JSONArray();
+
+            for (VM vm : machines) {
+                array.put(vm.toJson());
+            }
+
+            getPreferences(0)
+                    .edit()
+                    .putString("vms", array.toString())
+                    .apply();
+
+        } catch (Exception ignored) { }
+    }
+
+    private File vmDir(VM vm) {
+        return new File(
+                new File(getFilesDir(), "vms"),
+                vm.id
+        );
+    }
+
+    private void copyAssetTree(String asset, File dest)
+            throws IOException {
+
+        InputStream probe;
+
+        try {
+            probe = getAssets().open(asset);
+        } catch (IOException isDirectory) {
+            probe = null;
+        }
+
+        if (probe != null) {
+
+            if (dest.getParentFile() != null) {
+                dest.getParentFile().mkdirs();
+            }
+
+            try (
+                    InputStream in = probe;
+                    OutputStream out = new BufferedOutputStream(
+                            new FileOutputStream(dest)
+                    )
+            ) {
+                byte[] buffer = new byte[65536];
+                int n;
+
+                while ((n = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, n);
                 }
             }
+
+            dest.setExecutable(true, false);
+            return;
         }
 
-        dns.append(
-            "nameserver 1.1.1.1\n"
-            + "nameserver 8.8.8.8\n"
-        );
-
-        write(
-            new File(dir, "etc/resolv.conf"),
-            dns.toString()
-        );
-
-        if (!dir.getName().startsWith("archlinux")) {
-            write(
-                new File(
-                    dir,
-                    "etc/apt/apt.conf.d/99proot"
-                ),
-                "APT::Sandbox::User \"root\";\n"
-                + "Acquire::Retries \"5\";\n"
-            );
+        if (!dest.exists() && !dest.mkdirs()) {
+            throw new IOException("Не удалось создать " + dest);
         }
 
-        new File(dir, "tmp").mkdirs();
-        new File(dir, "usr/local/bin").mkdirs();
+        String[] children = getAssets().list(asset);
 
-        String desktopScript = "desktop";
-
-        if (
-            dir.getName().equals("archlinux-current")
-        ) {
-            desktopScript = "desktop-arch";
-
-        } else if (
-            dir.getName().equals("debian-trixie-kde")
-        ) {
-            desktopScript = "desktop-kde";
+        if (children != null) {
+            for (String child : children) {
+                copyAssetTree(
+                        asset + "/" + child,
+                        new File(dest, child)
+                );
+            }
         }
+    }
 
-        asset(
-            desktopScript,
-            new File(dir, "usr/local/bin/desktop")
-        );
+    private void createPflashFromTemplate(
+            File template,
+            File target,
+            long size
+    ) throws IOException {
 
-        String r = dir.getPath();
-        String bin = getFilesDir() + "/bin";
-
-        ProcessBuilder pb = new ProcessBuilder(
-            bin + "/proot",
-            "--link2symlink",
-            "--kill-on-exit",
-            "--sysvipc",
-            "-0",
-            "-r",
-            r,
-            "-b",
-            "/dev",
-            "-b",
-            "/proc",
-            "-b",
-            "/sys",
-            "-b",
-            r + "/tmp:/dev/shm",
-            "-w",
-            "/root",
-            "/usr/bin/env",
-            "-i",
-            "HOME=/root",
-            "TERM=dumb",
-            "LANG=C.UTF-8",
-            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "/bin/sh",
-            "/usr/local/bin/desktop"
-        );
-
-        pb.environment().put(
-            "PROOT_LOADER",
-            bin + "/loader"
-        );
-
-        pb.environment().put(
-            "PROOT_TMP_DIR",
-            getCacheDir().getPath()
-        );
-
-        pb.environment().put(
-            "LD_LIBRARY_PATH",
-            bin
-        );
-
-        pb.redirectErrorStream(true);
-
-        if (stopped) {
-            throw new InterruptedException();
-        }
-
-        Process p = pb.start();
-        proc = p;
+        target.getParentFile().mkdirs();
 
         try (
-            BufferedReader in = new BufferedReader(
-                new InputStreamReader(p.getInputStream())
-            )
+                RandomAccessFile out =
+                        new RandomAccessFile(target, "rw");
+
+                InputStream in =
+                        new java.io.FileInputStream(template)
         ) {
-            for (
-                String s;
-                (s = in.readLine()) != null;
-            ) {
-                if (s.equals("WSREADY")) {
-                    status = "Linux работает";
-                    ready = live = true;
-                } else {
-                    line(s);
+            out.setLength(size);
+
+            byte[] buffer = new byte[65536];
+            long pos = 0;
+            int n;
+
+            while ((n = in.read(buffer)) != -1) {
+
+                out.seek(pos);
+                out.write(buffer, 0, n);
+
+                pos += n;
+            }
+        }
+    }
+
+    private void copyFile(File src, File dst)
+            throws IOException {
+
+        if (dst.getParentFile() != null) {
+            dst.getParentFile().mkdirs();
+        }
+
+        try (
+                InputStream in =
+                        new java.io.FileInputStream(src);
+
+                OutputStream out =
+                        new FileOutputStream(dst)
+        ) {
+            byte[] buffer = new byte[65536];
+            int n;
+
+            while ((n = in.read(buffer)) != -1) {
+                out.write(buffer, 0, n);
+            }
+        }
+    }
+
+    private void deleteTree(File file) {
+        if (file == null || !file.exists()) return;
+
+        if (file.isDirectory()) {
+
+            File[] files = file.listFiles();
+
+            if (files != null) {
+                for (File child : files) {
+                    deleteTree(child);
                 }
             }
         }
 
-        int code = p.waitFor();
+        file.delete();
+    }
 
-        status = code == 0
-            ? "Выключено"
-            : "Остановилось (код " + code + "). Нажми ещё раз";
+    private void setGlobalStatus(String message) {
+        if (globalStatus != null) {
+            globalStatus.setText(message);
+        }
+    }
+
+    private String safeMessage(Exception e) {
+        String message = e.getMessage();
+
+        if (message == null || message.trim().isEmpty()) {
+            return e.getClass().getSimpleName();
+        }
+
+        return message;
+    }
+
+    private String formatBytes(long bytes) {
+        if (bytes < 0) {
+            return "размер неизвестен";
+        }
+
+        double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+
+        if (gb >= 1.0) {
+            return String.format(Locale.US, "%.2f ГБ", gb);
+        }
+
+        double mb = bytes / (1024.0 * 1024.0);
+
+        return String.format(Locale.US, "%.0f МБ", mb);
+    }
+
+    private LinearLayout card() {
+        LinearLayout c = new LinearLayout(this);
+
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setPadding(dp(16), dp(15), dp(16), dp(15));
+
+        GradientDrawable bg = new GradientDrawable();
+
+        bg.setColor(C_CARD);
+        bg.setCornerRadius(dp(18));
+
+        c.setBackground(bg);
+
+        return c;
+    }
+
+    private TextView text(
+            String value,
+            int size,
+            int color,
+            boolean bold
+    ) {
+        TextView view = new TextView(this);
+
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(color);
+
+        if (bold) {
+            view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        }
+
+        return view;
+    }
+
+    private Button button(String value) {
+        Button b = new Button(this);
+
+        b.setText(value);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(12);
+        b.setAllCaps(false);
+        b.setMinHeight(dp(44));
+
+        b.setBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(
+                        0xFF293650
+                )
+        );
+
+        return b;
+    }
+
+    private LinearLayout.LayoutParams fullWidth() {
+        return new LinearLayout.LayoutParams(-1, -2);
+    }
+
+    private void addTop(
+            LinearLayout parent,
+            View child,
+            int topDp
+    ) {
+        LinearLayout.LayoutParams params =
+                new LinearLayout.LayoutParams(-1, -2);
+
+        params.topMargin = dp(topDp);
+
+        parent.addView(child, params);
+    }
+
+    private int dp(int value) {
+        return (int) (
+                value *
+                getResources().getDisplayMetrics().density +
+                0.5f
+        );
     }
 }
