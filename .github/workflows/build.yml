@@ -1,28 +1,103 @@
-name: build
-on: workflow_dispatch
+name: WS Linux VM Build
+
+on:
+  workflow_dispatch:
+
 jobs:
   apk:
+    name: Build Android APK
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: 17 }
-      - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.7' }
-      - uses: actions/cache@v4
-        with: { path: ~/.android/debug.keystore, key: debugkey }
-      - name: proot
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Install build tools and firmware
         run: |
-          R=https://packages.termux.dev/apt/termux-main
-          curl -fsSL $R/dists/stable/main/binary-aarch64/Packages -o P
-          for p in proot libtalloc libandroid-shmem; do
-            f=$(awk -v p=$p '$1=="Package:"{x=$2==p} x&&$1=="Filename:"{print $2}' P)
-            curl -fsSL $R/$f -o $p.deb
-            dpkg-deb -x $p.deb x
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev python3 xz-utils
+
+          sudo apt-get download ovmf qemu-efi-aarch64
+
+          mkdir -p app/src/main/assets/firmware .firmware
+
+          for p in ./*.deb; do
+            dpkg-deb -x "$p" .firmware
           done
-          U=x/data/data/com.termux/files/usr
-          mkdir -p app/src/main/assets
-          cp -L $U/bin/proot $U/libexec/proot/loader $U/lib/libtalloc.so.2 $U/lib/libandroid-shmem.so app/src/main/assets/
-      - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with: { name: WSLinux, path: app/build/outputs/apk/debug/*.apk }
+
+          find .firmware/usr/share/OVMF \
+            -type f \
+            -name 'OVMF_CODE_4M.fd' \
+            -print -quit |
+            xargs -r -I{} cp "{}" \
+              app/src/main/assets/firmware/OVMF_CODE.fd
+
+          find .firmware/usr/share/OVMF \
+            -type f \
+            -name 'OVMF_VARS_4M.fd' \
+            -print -quit |
+            xargs -r -I{} cp "{}" \
+              app/src/main/assets/firmware/OVMF_VARS.fd
+
+          find .firmware/usr/share/qemu-efi-aarch64 \
+            -type f \
+            -name 'QEMU_EFI.fd' \
+            -print -quit |
+            xargs -r -I{} cp "{}" \
+              app/src/main/assets/firmware/AAVMF_CODE.fd
+
+          test -s app/src/main/assets/firmware/OVMF_CODE.fd
+          test -s app/src/main/assets/firmware/OVMF_VARS.fd
+          test -s app/src/main/assets/firmware/AAVMF_CODE.fd
+
+      - name: Fetch QEMU
+        run: python3 tools/fetch_qemu.py
+
+      - name: Download noVNC
+        run: |
+          git clone \
+            --depth 1 \
+            --recurse-submodules \
+            --branch v1.5.0 \
+            https://github.com/novnc/noVNC.git \
+            .novnc
+
+          rm -rf app/src/main/assets/novnc
+
+          mkdir -p app/src/main/assets/novnc
+
+          cp -a .novnc/core app/src/main/assets/novnc/
+          cp -a .novnc/vendor app/src/main/assets/novnc/ || true
+
+          cp .novnc/LICENSE.txt \
+            app/src/main/assets/novnc/LICENSE.txt
+
+      - name: Verify emulator files
+        run: |
+          file app/src/main/assets/qemu-prefix/bin/qemu-system-aarch64 |
+            grep -q 'ARM aarch64'
+
+          file app/src/main/assets/qemu-prefix/bin/qemu-system-x86_64 |
+            grep -q 'ARM aarch64'
+
+          test -s app/src/main/assets/novnc/core/rfb.js
+
+      - name: Build APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: WS-Linux-VM
+          path: app/build/outputs/apk/debug/*.apk
