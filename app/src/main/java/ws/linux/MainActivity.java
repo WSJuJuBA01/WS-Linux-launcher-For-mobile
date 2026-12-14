@@ -894,4 +894,4 @@ public class MainActivity extends Activity {
             ? "Выключено"
             : "Остановилось (код " + code + "). Нажми ещё раз";
     }
-            }
+}
