@@ -22,203 +22,150 @@ body{display:flex;flex-direction:row}
 import RFB from 'https://cdn.jsdelivr.net/gh/novnc/noVNC@v1.5.0/core/rfb.js';
 const $ = id => document.getElementById(id);
 const s = $('s'), t = $('t'), bar = $('bar'), l = $('l'), a = $('a');
-let r;
+
+// Касания работают как тачпад, короткий тап кликает там, где курсор
+const LONG_PRESS_MS = 600, TOUCH_SLOP = 8, SCROLL_STEP = 24, GAIN = 0.35;
+const touches = new Map();
+let r, gesture = null, buttonsDown = 0, suppressMouseUntil = 0;
+let curX = 0, curY = 0;
+
+const connected = () => r?._rfbConnectionState === 'connected';
+function showCursor() {
+  const c = s.querySelector('canvas');
+  if (!c || !connected()) return;
+  const b = c.getBoundingClientRect();
+  r._cursor.move(b.left + curX * b.width / r._fbWidth,
+                 b.top + curY * b.height / r._fbHeight);
+}
+function sendMouse(mask = buttonsDown) {
+  if (!connected()) return;
+  RFB.messages.pointerEvent(r._sock, Math.round(curX), Math.round(curY), mask);
+  showCursor();
+}
+function setButton(bit, down) {
+  buttonsDown = down ? buttonsDown | bit : buttonsDown & ~bit;
+  sendMouse();
+}
+function click(bit) {
+  sendMouse(buttonsDown | bit);
+  sendMouse();
+}
+
 function go() {
   r = new RFB(s, 'ws://127.0.0.1:5700');
   r.scaleViewport = true;
   r.focusOnClick = false;
+  r.showDotCursor = true;
   r.addEventListener('connect', () => {
-    mouseButtons = 0;
-    cursorX = Math.floor(r.framebufferWidth / 2);
-    cursorY = Math.floor(r.framebufferHeight / 2);
-    cursorFloatX = cursorX;
-    cursorFloatY = cursorY;
-    r.sendPointer(cursorX, cursorY, 0);
+    buttonsDown = 0;
+    curX = r._fbWidth / 2;
+    curY = r._fbHeight / 2;
+    sendMouse();
   });
   r.addEventListener('disconnect', () => {
-    mouseButtons = 0;
+    buttonsDown = 0;
     setTimeout(go, 2000);
   });
 }
 go();
+window.addEventListener('resize', () => setTimeout(showCursor, 200));
 
-// Touch acts like a relative touchpad; a stationary tap clicks at the cursor.
-let cursorX = 0, cursorY = 0, cursorFloatX = 0, cursorFloatY = 0;
-const LONG_PRESS_MS = 600, TOUCH_SLOP = 8, SCROLL_STEP = 24;
-const nativeTouchEvents = 'ontouchstart' in window || typeof window.TouchEvent === 'function';
-const touchPoints = new Map();
-let gesture = null, mouseButtons = 0, suppressMouseUntil = 0;
-function sendMouse(buttons = mouseButtons) {
-  if (r?.framebufferWidth && r?.framebufferHeight)
-    r.sendPointer(cursorX, cursorY, buttons);
-}
-function setMouseButton(button, down) {
-  mouseButtons = down ? mouseButtons | button : mouseButtons & ~button;
-  sendMouse();
-}
-function clickMouse(button) {
-  sendMouse(mouseButtons | button);
-  sendMouse();
-}
-function touchEvent(e) {
-  e.preventDefault();
-  e.stopImmediatePropagation();
-}
-function beginTouch(id, x, y, capturePointer) {
-  if (touchPoints.has(id)) return;
-  suppressMouseUntil = Date.now() + 800;
-  touchPoints.set(id, {x, y});
-  if (capturePointer) s.setPointerCapture(id);
-  if (touchPoints.size === 1) {
-    gesture = {
-      type: 'single', id, startX: x, startY: y,
-      moved: false, longPressed: false
-    };
-    gesture.timer = setTimeout(() => {
-      if (gesture?.type === 'single' && gesture.id === id && !gesture.moved) {
-        gesture.longPressed = true;
-        setMouseButton(1, true);
+const averageY = ids => ids.reduce((sum, id) => sum + touches.get(id).y, 0) / ids.length;
+
+function beginTouch(id, x, y) {
+  touches.set(id, {x, y});
+  if (touches.size === 1) {
+    const g = gesture = {type: 'single', id, startX: x, startY: y, moved: false, long: false};
+    g.timer = setTimeout(() => {
+      if (gesture === g && !g.moved) {
+        g.long = true;
+        setButton(1, true);
       }
     }, LONG_PRESS_MS);
-  } else if (touchPoints.size === 2 && gesture?.type === 'single') {
+  } else if (touches.size === 2 && gesture?.type === 'single') {
     clearTimeout(gesture.timer);
-    if (gesture.longPressed) setMouseButton(1, false);
-    const ids = [...touchPoints.keys()];
-    const startY = ids.reduce((sum, id) => sum + touchPoints.get(id).y, 0) / ids.length;
-    gesture = {type: 'multi', ids, startY, moved: false, canceled: false, remainder: 0};
+    if (gesture.long) setButton(1, false);
+    const ids = [...touches.keys()];
+    gesture = {type: 'multi', ids, startY: averageY(ids), moved: false, canceled: false, rest: 0};
   } else {
-    if (gesture?.timer) clearTimeout(gesture.timer);
-    if (mouseButtons & 1) setMouseButton(1, false);
+    clearTimeout(gesture?.timer);
+    if (buttonsDown & 1) setButton(1, false);
     gesture = {type: 'ignored'};
   }
 }
+
 function moveTouch(id, x, y) {
-  const point = touchPoints.get(id);
-  if (!point) return;
-  const previousY = gesture?.type === 'multi' && !gesture.canceled
-    ? gesture.ids.reduce((sum, touchId) => sum + touchPoints.get(touchId).y, 0) / gesture.ids.length : 0;
-  const dx = x - point.x, dy = y - point.y;
-  point.x = x;
-  point.y = y;
-  if (gesture?.type === 'single' && gesture.id === id) {
-    if (!gesture.moved && Math.hypot(x - gesture.startX, y - gesture.startY) > TOUCH_SLOP) {
-      gesture.moved = true;
-      clearTimeout(gesture.timer);
-    }
-    if (!gesture.moved && !gesture.longPressed) return;
-  } else if (gesture?.type === 'multi') {
-    if (gesture.canceled) return;
-    if (gesture.released) {
-      if (Math.hypot(dx, dy) > TOUCH_SLOP) gesture.canceled = true;
-      return;
-    }
-    const currentY = gesture.ids.reduce((sum, touchId) => sum + touchPoints.get(touchId).y, 0) / gesture.ids.length;
-    if (!gesture.moved && Math.abs(currentY - gesture.startY) > TOUCH_SLOP)
-      gesture.moved = true;
-    if (!gesture.moved) return;
-    gesture.remainder += previousY - currentY;
-    while (gesture.remainder >= SCROLL_STEP) {
-      sendMouse(mouseButtons | 16);
-      sendMouse();
-      gesture.remainder -= SCROLL_STEP;
-    }
-    while (gesture.remainder <= -SCROLL_STEP) {
-      sendMouse(mouseButtons | 8);
-      sendMouse();
-      gesture.remainder += SCROLL_STEP;
-    }
-    return;
-  } else {
+  const p = touches.get(id);
+  if (!p) return;
+  const g = gesture;
+  const prevY = g?.type === 'multi' && !g.released ? averageY(g.ids) : 0;
+  const dx = x - p.x, dy = y - p.y;
+  p.x = x;
+  p.y = y;
+  if (g?.type === 'multi') {
+    if (g.canceled || g.released) return;
+    const nowY = averageY(g.ids);
+    if (Math.abs(nowY - g.startY) > TOUCH_SLOP) g.moved = true;
+    if (!g.moved) return;
+    g.rest += prevY - nowY;
+    for (; g.rest >= SCROLL_STEP; g.rest -= SCROLL_STEP) click(16);
+    for (; g.rest <= -SCROLL_STEP; g.rest += SCROLL_STEP) click(8);
     return;
   }
-  if (!r?.framebufferWidth || !r?.framebufferHeight) return;
-  const canvas = s.querySelector('canvas');
-  const bounds = canvas?.getBoundingClientRect();
-  const width = Math.max(1, bounds?.width || s.clientWidth);
-  const height = Math.max(1, bounds?.height || s.clientHeight);
-  const gain = 0.35;
-  cursorFloatX = Math.max(0, Math.min(r.framebufferWidth - 1,
-    cursorFloatX + dx * r.framebufferWidth / width * gain));
-  cursorFloatY = Math.max(0, Math.min(r.framebufferHeight - 1,
-    cursorFloatY + dy * r.framebufferHeight / height * gain));
-  cursorX = Math.round(cursorFloatX);
-  cursorY = Math.round(cursorFloatY);
+  if (g?.type !== 'single' || g.id !== id) return;
+  if (!g.moved && Math.hypot(x - g.startX, y - g.startY) > TOUCH_SLOP) {
+    g.moved = true;
+    clearTimeout(g.timer);
+  }
+  if ((!g.moved && !g.long) || !connected()) return;
+  const b = s.querySelector('canvas').getBoundingClientRect();
+  const clamp = (v, max) => Math.max(0, Math.min(max - 1, v));
+  curX = clamp(curX + dx * r._fbWidth / Math.max(1, b.width) * GAIN, r._fbWidth);
+  curY = clamp(curY + dy * r._fbHeight / Math.max(1, b.height) * GAIN, r._fbHeight);
   sendMouse();
 }
+
 function finishTouch(id, canceled) {
-  if (!touchPoints.has(id)) return;
-  touchPoints.delete(id);
-  suppressMouseUntil = Date.now() + 800;
-  if (gesture?.type === 'single' && gesture.id === id) {
-    clearTimeout(gesture.timer);
-    if (gesture.longPressed) setMouseButton(1, false);
-    else if (!canceled && !gesture.moved) clickMouse(1);
+  if (!touches.delete(id)) return;
+  const g = gesture;
+  if (g?.type === 'single' && g.id === id) {
+    clearTimeout(g.timer);
+    if (g.long) setButton(1, false);
+    else if (!canceled && !g.moved) click(1);
     gesture = null;
-  } else if (gesture?.type === 'multi') {
-    gesture.canceled ||= canceled;
-    gesture.ids = gesture.ids.filter(touchId => touchId !== id);
-    if (touchPoints.size === 0) {
-      if (!gesture.canceled && !gesture.moved) clickMouse(4);
+  } else if (g?.type === 'multi') {
+    g.canceled ||= canceled;
+    g.released = true;
+    if (!touches.size) {
+      if (!g.canceled && !g.moved) click(4);
       gesture = null;
-    } else {
-      gesture.released = true;
     }
-  } else if (touchPoints.size === 0) {
+  } else if (!touches.size) {
     gesture = null;
   }
 }
-if (nativeTouchEvents) {
-  // Capture before noVNC's canvas GestureHandler, which otherwise moves the cursor directly under the finger.
-  s.addEventListener('touchstart', e => {
-    touchEvent(e);
-    for (const point of e.changedTouches)
-      beginTouch(point.identifier, point.clientX, point.clientY, false);
-  }, {capture: true, passive: false});
-  s.addEventListener('touchmove', e => {
-    touchEvent(e);
-    for (const point of e.changedTouches)
-      moveTouch(point.identifier, point.clientX, point.clientY);
-  }, {capture: true, passive: false});
-  const endTouchEvent = canceled => e => {
-    touchEvent(e);
-    for (const point of e.changedTouches)
-      finishTouch(point.identifier, canceled);
-  };
-  s.addEventListener('touchend', endTouchEvent(false), {capture: true, passive: false});
-  s.addEventListener('touchcancel', endTouchEvent(true), {capture: true, passive: false});
-} else {
-  s.addEventListener('pointerdown', e => {
-    if (e.pointerType !== 'touch') return;
-    touchEvent(e);
-    beginTouch(e.pointerId, e.clientX, e.clientY, true);
-  }, true);
-  s.addEventListener('pointermove', e => {
-    if (e.pointerType !== 'touch') return;
-    touchEvent(e);
-    moveTouch(e.pointerId, e.clientX, e.clientY);
-  }, true);
-  s.addEventListener('pointerup', e => {
-    if (e.pointerType !== 'touch') return;
-    touchEvent(e);
-    finishTouch(e.pointerId, false);
-  }, true);
-  s.addEventListener('pointercancel', e => {
-    if (e.pointerType !== 'touch') return;
-    touchEvent(e);
-    finishTouch(e.pointerId, true);
-  }, true);
-}
-s.addEventListener('mousedown', suppressTouchMouse, true);
-s.addEventListener('mousemove', suppressTouchMouse, true);
-s.addEventListener('mouseup', suppressTouchMouse, true);
-s.addEventListener('click', suppressTouchMouse, true);
-function suppressTouchMouse(e) {
-  if (touchPoints.size === 0 && !e.sourceCapabilities?.firesTouchEvents && Date.now() >= suppressMouseUntil) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-}
 
-// геймпад: кнопка держится, пока палец на ней
+// Перехватываем касания раньше, чем их получит noVNC
+function onTouch(type, handler) {
+  s.addEventListener(type, e => {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    suppressMouseUntil = Date.now() + 800;
+    for (const p of e.changedTouches) handler(p);
+  }, {capture: true, passive: false});
+}
+onTouch('touchstart', p => beginTouch(p.identifier, p.clientX, p.clientY));
+onTouch('touchmove', p => moveTouch(p.identifier, p.clientX, p.clientY));
+onTouch('touchend', p => finishTouch(p.identifier, false));
+onTouch('touchcancel', p => finishTouch(p.identifier, true));
+for (const type of ['mousedown', 'mousemove', 'mouseup', 'click'])
+  s.addEventListener(type, e => {
+    if (!touches.size && Date.now() >= suppressMouseUntil) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+
+// Геймпад: кнопка держится, пока палец на ней
 function hold(parent, label, sym, cell) {
   const b = document.createElement('button');
   let down = 0;
@@ -283,4 +230,4 @@ t.onkeydown = e => { if (e.key === 'Enter') r.sendKey(0xff0d); };
 const ic = d => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="${d}"/></svg>`;
 bar.children[0].innerHTML = ic('M3 6h18v12H3zM7 10h0M12 10h0M17 10h0M8 14h8');
 bar.children[1].innerHTML = ic('M7 8h10a5 5 0 0 1 0 10l-3-3h-4l-3 3A5 5 0 0 1 7 8zM8 10v4M6 12h4M16 12h0');
-</script>
+  </script>
