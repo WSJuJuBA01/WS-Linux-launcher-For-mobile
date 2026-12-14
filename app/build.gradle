@@ -1,23 +1,37 @@
-plugins { id 'com.android.application' }
+plugins {
+    id 'com.android.application'
+}
+
 android {
     namespace 'ws.linux'
     compileSdk 34
+
     defaultConfig {
         applicationId 'ws.linux'
         minSdk 26
-        targetSdk 28   // не поднимать: иначе Android запретит запуск proot
-        versionCode 3
-        versionName '1.5'
+        targetSdk 28
+
+        // Обновление версии приложения.
+        versionCode 4
+        versionName '1.6'
     }
+
     lint {
         disable += 'ExpiredTargetSdkVersion'
     }
-    buildTypes { debug { debuggable false } }   // так распаковка заметно быстрее
+
+    buildTypes {
+        debug {
+            debuggable false
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
 dependencies {
     implementation 'org.tukaani:xz:1.9'
     implementation 'org.apache.commons:commons-compress:1.21'
