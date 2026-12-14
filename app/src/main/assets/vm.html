@@ -45,6 +45,7 @@ go();
 // Touch acts like a relative touchpad; a stationary tap clicks at the cursor.
 let cursorX = 0, cursorY = 0, cursorFloatX = 0, cursorFloatY = 0;
 const LONG_PRESS_MS = 600, TOUCH_SLOP = 8, SCROLL_STEP = 24;
+const nativeTouchEvents = 'ontouchstart' in window || typeof window.TouchEvent === 'function';
 const touchPoints = new Map();
 let gesture = null, mouseButtons = 0, suppressMouseUntil = 0;
 function sendMouse(buttons = mouseButtons) {
@@ -60,24 +61,21 @@ function clickMouse(button) {
   sendMouse();
 }
 function touchEvent(e) {
-  if (e.pointerType !== 'touch') return;
   e.preventDefault();
   e.stopImmediatePropagation();
 }
-s.addEventListener('pointerdown', e => {
-  if (e.pointerType !== 'touch') return;
-  touchEvent(e);
-  if (touchPoints.has(e.pointerId)) return;
+function beginTouch(id, x, y, capturePointer) {
+  if (touchPoints.has(id)) return;
   suppressMouseUntil = Date.now() + 800;
-  touchPoints.set(e.pointerId, {x: e.clientX, y: e.clientY});
-  s.setPointerCapture(e.pointerId);
+  touchPoints.set(id, {x, y});
+  if (capturePointer) s.setPointerCapture(id);
   if (touchPoints.size === 1) {
     gesture = {
-      type: 'single', id: e.pointerId, startX: e.clientX, startY: e.clientY,
+      type: 'single', id, startX: x, startY: y,
       moved: false, longPressed: false
     };
     gesture.timer = setTimeout(() => {
-      if (gesture?.type === 'single' && gesture.id === e.pointerId && !gesture.moved) {
+      if (gesture?.type === 'single' && gesture.id === id && !gesture.moved) {
         gesture.longPressed = true;
         setMouseButton(1, true);
       }
@@ -93,19 +91,17 @@ s.addEventListener('pointerdown', e => {
     if (mouseButtons & 1) setMouseButton(1, false);
     gesture = {type: 'ignored'};
   }
-}, true);
-s.addEventListener('pointermove', e => {
-  if (e.pointerType !== 'touch') return;
-  touchEvent(e);
-  const point = touchPoints.get(e.pointerId);
+}
+function moveTouch(id, x, y) {
+  const point = touchPoints.get(id);
   if (!point) return;
   const previousY = gesture?.type === 'multi' && !gesture.canceled
-    ? gesture.ids.reduce((sum, id) => sum + touchPoints.get(id).y, 0) / gesture.ids.length : 0;
-  const dx = e.clientX - point.x, dy = e.clientY - point.y;
-  point.x = e.clientX;
-  point.y = e.clientY;
-  if (gesture?.type === 'single' && gesture.id === e.pointerId) {
-    if (!gesture.moved && Math.hypot(e.clientX - gesture.startX, e.clientY - gesture.startY) > TOUCH_SLOP) {
+    ? gesture.ids.reduce((sum, touchId) => sum + touchPoints.get(touchId).y, 0) / gesture.ids.length : 0;
+  const dx = x - point.x, dy = y - point.y;
+  point.x = x;
+  point.y = y;
+  if (gesture?.type === 'single' && gesture.id === id) {
+    if (!gesture.moved && Math.hypot(x - gesture.startX, y - gesture.startY) > TOUCH_SLOP) {
       gesture.moved = true;
       clearTimeout(gesture.timer);
     }
@@ -116,7 +112,7 @@ s.addEventListener('pointermove', e => {
       if (Math.hypot(dx, dy) > TOUCH_SLOP) gesture.canceled = true;
       return;
     }
-    const currentY = gesture.ids.reduce((sum, id) => sum + touchPoints.get(id).y, 0) / gesture.ids.length;
+    const currentY = gesture.ids.reduce((sum, touchId) => sum + touchPoints.get(touchId).y, 0) / gesture.ids.length;
     if (!gesture.moved && Math.abs(currentY - gesture.startY) > TOUCH_SLOP)
       gesture.moved = true;
     if (!gesture.moved) return;
@@ -148,21 +144,19 @@ s.addEventListener('pointermove', e => {
   cursorX = Math.round(cursorFloatX);
   cursorY = Math.round(cursorFloatY);
   sendMouse();
-}, true);
-function finishTouch(e, canceled) {
-  if (e.pointerType !== 'touch') return;
-  touchEvent(e);
-  if (!touchPoints.has(e.pointerId)) return;
-  touchPoints.delete(e.pointerId);
+}
+function finishTouch(id, canceled) {
+  if (!touchPoints.has(id)) return;
+  touchPoints.delete(id);
   suppressMouseUntil = Date.now() + 800;
-  if (gesture?.type === 'single' && gesture.id === e.pointerId) {
+  if (gesture?.type === 'single' && gesture.id === id) {
     clearTimeout(gesture.timer);
     if (gesture.longPressed) setMouseButton(1, false);
     else if (!canceled && !gesture.moved) clickMouse(1);
     gesture = null;
   } else if (gesture?.type === 'multi') {
     gesture.canceled ||= canceled;
-    gesture.ids = gesture.ids.filter(id => id !== e.pointerId);
+    gesture.ids = gesture.ids.filter(touchId => touchId !== id);
     if (touchPoints.size === 0) {
       if (!gesture.canceled && !gesture.moved) clickMouse(4);
       gesture = null;
@@ -173,8 +167,47 @@ function finishTouch(e, canceled) {
     gesture = null;
   }
 }
-s.addEventListener('pointerup', e => finishTouch(e, false), true);
-s.addEventListener('pointercancel', e => finishTouch(e, true), true);
+if (nativeTouchEvents) {
+  // Capture before noVNC's canvas GestureHandler, which otherwise moves the cursor directly under the finger.
+  s.addEventListener('touchstart', e => {
+    touchEvent(e);
+    for (const point of e.changedTouches)
+      beginTouch(point.identifier, point.clientX, point.clientY, false);
+  }, {capture: true, passive: false});
+  s.addEventListener('touchmove', e => {
+    touchEvent(e);
+    for (const point of e.changedTouches)
+      moveTouch(point.identifier, point.clientX, point.clientY);
+  }, {capture: true, passive: false});
+  const endTouchEvent = canceled => e => {
+    touchEvent(e);
+    for (const point of e.changedTouches)
+      finishTouch(point.identifier, canceled);
+  };
+  s.addEventListener('touchend', endTouchEvent(false), {capture: true, passive: false});
+  s.addEventListener('touchcancel', endTouchEvent(true), {capture: true, passive: false});
+} else {
+  s.addEventListener('pointerdown', e => {
+    if (e.pointerType !== 'touch') return;
+    touchEvent(e);
+    beginTouch(e.pointerId, e.clientX, e.clientY, true);
+  }, true);
+  s.addEventListener('pointermove', e => {
+    if (e.pointerType !== 'touch') return;
+    touchEvent(e);
+    moveTouch(e.pointerId, e.clientX, e.clientY);
+  }, true);
+  s.addEventListener('pointerup', e => {
+    if (e.pointerType !== 'touch') return;
+    touchEvent(e);
+    finishTouch(e.pointerId, false);
+  }, true);
+  s.addEventListener('pointercancel', e => {
+    if (e.pointerType !== 'touch') return;
+    touchEvent(e);
+    finishTouch(e.pointerId, true);
+  }, true);
+}
 s.addEventListener('mousedown', suppressTouchMouse, true);
 s.addEventListener('mousemove', suppressTouchMouse, true);
 s.addEventListener('mouseup', suppressTouchMouse, true);
