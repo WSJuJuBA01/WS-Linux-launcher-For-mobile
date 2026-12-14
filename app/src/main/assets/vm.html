@@ -3,7 +3,7 @@
 <style>
 html,body{margin:0;height:100%;background:#000;user-select:none;-webkit-user-select:none}
 body{display:flex;flex-direction:column}
-#s{flex:1;min-height:0}
+#s{flex:1;min-height:0;touch-action:none}
 #bar{display:flex}
 #bar button{flex:1;padding:8px 0}
 #t{position:fixed;top:0;width:1px;height:1px;opacity:0}
@@ -25,9 +25,63 @@ function go() {
   r = new RFB(s, 'ws://127.0.0.1:5700');
   r.scaleViewport = true;
   r.focusOnClick = false;
+  r.addEventListener('connect', () => {
+    cursorX = Math.floor(r.framebufferWidth / 2);
+    cursorY = Math.floor(r.framebufferHeight / 2);
+    r.sendPointer(cursorX, cursorY, 0);
+  });
   r.addEventListener('disconnect', () => setTimeout(go, 2000));
 }
 go();
+
+// Touch acts like a relative touchpad; a stationary tap clicks at the cursor.
+let cursorX = 0, cursorY = 0, touch = null;
+function touchEvent(e) {
+  if (e.pointerType !== 'touch') return;
+  e.preventDefault();
+  e.stopPropagation();
+}
+s.addEventListener('pointerdown', e => {
+  if (e.pointerType !== 'touch') return;
+  touchEvent(e);
+  if (touch) return;
+  touch = {id: e.pointerId, x: e.clientX, y: e.clientY,
+    startX: e.clientX, startY: e.clientY, moved: false};
+  s.setPointerCapture(e.pointerId);
+}, true);
+s.addEventListener('pointermove', e => {
+  if (e.pointerType !== 'touch') return;
+  touchEvent(e);
+  if (!touch || e.pointerId !== touch.id || !r?.framebufferWidth || !r?.framebufferHeight) return;
+  const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
+  touch.x = e.clientX;
+  touch.y = e.clientY;
+  if (Math.hypot(e.clientX - touch.startX, e.clientY - touch.startY) > 8)
+    touch.moved = true;
+  const canvas = s.querySelector('canvas');
+  const bounds = canvas?.getBoundingClientRect();
+  const width = Math.max(1, bounds?.width || s.clientWidth);
+  const height = Math.max(1, bounds?.height || s.clientHeight);
+  cursorX = Math.max(0, Math.min(r.framebufferWidth - 1,
+    cursorX + Math.round(dx * r.framebufferWidth / width)));
+  cursorY = Math.max(0, Math.min(r.framebufferHeight - 1,
+    cursorY + Math.round(dy * r.framebufferHeight / height)));
+  r.sendPointer(cursorX, cursorY, 0);
+}, true);
+function finishTouch(e, click) {
+  if (e.pointerType !== 'touch') return;
+  touchEvent(e);
+  if (!touch || e.pointerId !== touch.id) return;
+  if (click && !touch.moved) {
+    if (r?.framebufferWidth) {
+      r.sendPointer(cursorX, cursorY, 1);
+      r.sendPointer(cursorX, cursorY, 0);
+    }
+  }
+  touch = null;
+}
+s.addEventListener('pointerup', e => finishTouch(e, true), true);
+s.addEventListener('pointercancel', e => finishTouch(e, false), true);
 
 // геймпад: кнопка держится, пока палец на ней
 function hold(parent, label, sym, cell) {
