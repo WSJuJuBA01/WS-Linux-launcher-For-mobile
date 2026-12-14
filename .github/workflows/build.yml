@@ -46,21 +46,22 @@ jobs:
 
           cd "$GITHUB_WORKSPACE"
 
-          echo "=== Найденные файлы прошивки ==="
-          find .firmware/usr/share -type f \
-            \( -name '*CODE*.fd' -o -name '*VARS*.fd' \)
+          echo "=== Проверка OVMF ==="
 
-          OVMF_CODE="$(find .firmware/usr/share/OVMF \
-            -type f -name 'OVMF_CODE_4M.fd' -print -quit)"
+          OVMF_CODE=".firmware/usr/share/OVMF/OVMF_CODE_4M.fd"
+          OVMF_VARS=".firmware/usr/share/OVMF/OVMF_VARS_4M.fd"
 
-          OVMF_VARS="$(find .firmware/usr/share/OVMF \
-            -type f -name 'OVMF_VARS_4M.fd' -print -quit)"
+          echo "=== Проверка AAVMF ==="
 
-          AAVMF_CODE="$(find .firmware/usr/share/AAVMF \
-            -type f -name 'AAVMF_CODE.fd' -print -quit)"
+          AAVMF_CODE=".firmware/usr/share/AAVMF/AAVMF_CODE.fd"
+          AAVMF_VARS=".firmware/usr/share/AAVMF/AAVMF_VARS.fd"
 
-          AAVMF_VARS="$(find .firmware/usr/share/AAVMF \
-            -type f -name 'AAVMF_VARS.fd' -print -quit)"
+          if [[ ! -e "$AAVMF_CODE" ]]; then
+            echo "Символическая ссылка AAVMF_CODE.fd отсутствует."
+            echo "Использую обычную прошивку без Secure Boot."
+
+            AAVMF_CODE=".firmware/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd"
+          fi
 
           for item in \
             "$OVMF_CODE" \
@@ -68,26 +69,30 @@ jobs:
             "$AAVMF_CODE" \
             "$AAVMF_VARS"; do
 
-            if [[ -z "$item" ]]; then
-              echo "ERROR: Не найден необходимый UEFI-файл."
+            if [[ ! -s "$item" ]]; then
+              echo "ERROR: Файл не найден или пустой: $item"
               exit 1
             fi
           done
 
-          cp "$OVMF_CODE" \
+          echo "=== Копирование UEFI ==="
+
+          cp -L "$OVMF_CODE" \
             app/src/main/assets/firmware/OVMF_CODE.fd
 
-          cp "$OVMF_VARS" \
+          cp -L "$OVMF_VARS" \
             app/src/main/assets/firmware/OVMF_VARS.fd
 
-          cp "$AAVMF_CODE" \
+          cp -L "$AAVMF_CODE" \
             app/src/main/assets/firmware/AAVMF_CODE.fd
 
-          cp "$AAVMF_VARS" \
+          cp -L "$AAVMF_VARS" \
             app/src/main/assets/firmware/AAVMF_VARS.fd
 
-          echo "=== UEFI готов ==="
+          echo "=== Размеры прошивок ==="
           ls -lh app/src/main/assets/firmware/
+
+          echo "UEFI успешно подготовлен."
 
       - name: Fetch QEMU
         run: python3 tools/fetch_qemu.py
@@ -112,8 +117,9 @@ jobs:
             app/src/main/assets/novnc/LICENSE.txt
 
       - name: Verify emulator files
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           file app/src/main/assets/qemu-prefix/bin/qemu-system-aarch64 |
             grep -q 'ARM aarch64'
@@ -128,7 +134,7 @@ jobs:
 
           test -s app/src/main/assets/novnc/core/rfb.js
 
-          echo "Все файлы найдены."
+          echo "Все файлы эмулятора найдены."
 
       - name: Build APK
         run: gradle assembleDebug
