@@ -11,9 +11,8 @@ android {
         minSdk 26
         targetSdk 28
 
-        // Обновление версии приложения.
-        versionCode 4
-        versionName '1.6'
+        versionCode 7
+        versionName '2.1.0'
     }
 
     lint {
@@ -33,6 +32,4 @@ android {
 }
 
 dependencies {
-    implementation 'org.tukaani:xz:1.9'
-    implementation 'org.apache.commons:commons-compress:1.21'
 }
