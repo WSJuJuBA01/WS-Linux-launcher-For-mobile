@@ -28,19 +28,37 @@ function go() {
   r.scaleViewport = true;
   r.focusOnClick = false;
   r.addEventListener('connect', () => {
+    mouseButtons = 0;
     cursorX = Math.floor(r.framebufferWidth / 2);
     cursorY = Math.floor(r.framebufferHeight / 2);
     cursorFloatX = cursorX;
     cursorFloatY = cursorY;
     r.sendPointer(cursorX, cursorY, 0);
   });
-  r.addEventListener('disconnect', () => setTimeout(go, 2000));
+  r.addEventListener('disconnect', () => {
+    mouseButtons = 0;
+    setTimeout(go, 2000);
+  });
 }
 go();
 
 // Touch acts like a relative touchpad; a stationary tap clicks at the cursor.
 let cursorX = 0, cursorY = 0, cursorFloatX = 0, cursorFloatY = 0;
-let touch = null, suppressMouseUntil = 0;
+const LONG_PRESS_MS = 600, TOUCH_SLOP = 8, SCROLL_STEP = 24;
+const touchPoints = new Map();
+let gesture = null, mouseButtons = 0, suppressMouseUntil = 0;
+function sendMouse(buttons = mouseButtons) {
+  if (r?.framebufferWidth && r?.framebufferHeight)
+    r.sendPointer(cursorX, cursorY, buttons);
+}
+function setMouseButton(button, down) {
+  mouseButtons = down ? mouseButtons | button : mouseButtons & ~button;
+  sendMouse();
+}
+function clickMouse(button) {
+  sendMouse(mouseButtons | button);
+  sendMouse();
+}
 function touchEvent(e) {
   if (e.pointerType !== 'touch') return;
   e.preventDefault();
@@ -49,21 +67,75 @@ function touchEvent(e) {
 s.addEventListener('pointerdown', e => {
   if (e.pointerType !== 'touch') return;
   touchEvent(e);
-  if (touch) return;
+  if (touchPoints.has(e.pointerId)) return;
   suppressMouseUntil = Date.now() + 800;
-  touch = {id: e.pointerId, x: e.clientX, y: e.clientY,
-    startX: e.clientX, startY: e.clientY, moved: false};
+  touchPoints.set(e.pointerId, {x: e.clientX, y: e.clientY});
   s.setPointerCapture(e.pointerId);
+  if (touchPoints.size === 1) {
+    gesture = {
+      type: 'single', id: e.pointerId, startX: e.clientX, startY: e.clientY,
+      moved: false, longPressed: false
+    };
+    gesture.timer = setTimeout(() => {
+      if (gesture?.type === 'single' && gesture.id === e.pointerId && !gesture.moved) {
+        gesture.longPressed = true;
+        setMouseButton(1, true);
+      }
+    }, LONG_PRESS_MS);
+  } else if (touchPoints.size === 2 && gesture?.type === 'single') {
+    clearTimeout(gesture.timer);
+    if (gesture.longPressed) setMouseButton(1, false);
+    const ids = [...touchPoints.keys()];
+    const startY = ids.reduce((sum, id) => sum + touchPoints.get(id).y, 0) / ids.length;
+    gesture = {type: 'multi', ids, startY, moved: false, canceled: false, remainder: 0};
+  } else {
+    if (gesture?.timer) clearTimeout(gesture.timer);
+    if (mouseButtons & 1) setMouseButton(1, false);
+    gesture = {type: 'ignored'};
+  }
 }, true);
 s.addEventListener('pointermove', e => {
   if (e.pointerType !== 'touch') return;
   touchEvent(e);
-  if (!touch || e.pointerId !== touch.id || !r?.framebufferWidth || !r?.framebufferHeight) return;
-  const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
-  touch.x = e.clientX;
-  touch.y = e.clientY;
-  if (Math.hypot(e.clientX - touch.startX, e.clientY - touch.startY) > 8)
-    touch.moved = true;
+  const point = touchPoints.get(e.pointerId);
+  if (!point) return;
+  const previousY = gesture?.type === 'multi' && !gesture.canceled
+    ? gesture.ids.reduce((sum, id) => sum + touchPoints.get(id).y, 0) / gesture.ids.length : 0;
+  const dx = e.clientX - point.x, dy = e.clientY - point.y;
+  point.x = e.clientX;
+  point.y = e.clientY;
+  if (gesture?.type === 'single' && gesture.id === e.pointerId) {
+    if (!gesture.moved && Math.hypot(e.clientX - gesture.startX, e.clientY - gesture.startY) > TOUCH_SLOP) {
+      gesture.moved = true;
+      clearTimeout(gesture.timer);
+    }
+    if (!gesture.moved && !gesture.longPressed) return;
+  } else if (gesture?.type === 'multi') {
+    if (gesture.canceled) return;
+    if (gesture.released) {
+      if (Math.hypot(dx, dy) > TOUCH_SLOP) gesture.canceled = true;
+      return;
+    }
+    const currentY = gesture.ids.reduce((sum, id) => sum + touchPoints.get(id).y, 0) / gesture.ids.length;
+    if (!gesture.moved && Math.abs(currentY - gesture.startY) > TOUCH_SLOP)
+      gesture.moved = true;
+    if (!gesture.moved) return;
+    gesture.remainder += previousY - currentY;
+    while (gesture.remainder >= SCROLL_STEP) {
+      sendMouse(mouseButtons | 16);
+      sendMouse();
+      gesture.remainder -= SCROLL_STEP;
+    }
+    while (gesture.remainder <= -SCROLL_STEP) {
+      sendMouse(mouseButtons | 8);
+      sendMouse();
+      gesture.remainder += SCROLL_STEP;
+    }
+    return;
+  } else {
+    return;
+  }
+  if (!r?.framebufferWidth || !r?.framebufferHeight) return;
   const canvas = s.querySelector('canvas');
   const bounds = canvas?.getBoundingClientRect();
   const width = Math.max(1, bounds?.width || s.clientWidth);
@@ -75,29 +147,40 @@ s.addEventListener('pointermove', e => {
     cursorFloatY + dy * r.framebufferHeight / height * gain));
   cursorX = Math.round(cursorFloatX);
   cursorY = Math.round(cursorFloatY);
-  r.sendPointer(cursorX, cursorY, 0);
+  sendMouse();
 }, true);
-function finishTouch(e, click) {
+function finishTouch(e, canceled) {
   if (e.pointerType !== 'touch') return;
   touchEvent(e);
-  if (!touch || e.pointerId !== touch.id) return;
-  if (click && !touch.moved) {
-    if (r?.framebufferWidth) {
-      r.sendPointer(cursorX, cursorY, 1);
-      r.sendPointer(cursorX, cursorY, 0);
-    }
-  }
+  if (!touchPoints.has(e.pointerId)) return;
+  touchPoints.delete(e.pointerId);
   suppressMouseUntil = Date.now() + 800;
-  touch = null;
+  if (gesture?.type === 'single' && gesture.id === e.pointerId) {
+    clearTimeout(gesture.timer);
+    if (gesture.longPressed) setMouseButton(1, false);
+    else if (!canceled && !gesture.moved) clickMouse(1);
+    gesture = null;
+  } else if (gesture?.type === 'multi') {
+    gesture.canceled ||= canceled;
+    gesture.ids = gesture.ids.filter(id => id !== e.pointerId);
+    if (touchPoints.size === 0) {
+      if (!gesture.canceled && !gesture.moved) clickMouse(4);
+      gesture = null;
+    } else {
+      gesture.released = true;
+    }
+  } else if (touchPoints.size === 0) {
+    gesture = null;
+  }
 }
-s.addEventListener('pointerup', e => finishTouch(e, true), true);
-s.addEventListener('pointercancel', e => finishTouch(e, false), true);
+s.addEventListener('pointerup', e => finishTouch(e, false), true);
+s.addEventListener('pointercancel', e => finishTouch(e, true), true);
 s.addEventListener('mousedown', suppressTouchMouse, true);
 s.addEventListener('mousemove', suppressTouchMouse, true);
 s.addEventListener('mouseup', suppressTouchMouse, true);
 s.addEventListener('click', suppressTouchMouse, true);
 function suppressTouchMouse(e) {
-  if (!touch && !e.sourceCapabilities?.firesTouchEvents && Date.now() >= suppressMouseUntil) return;
+  if (touchPoints.size === 0 && !e.sourceCapabilities?.firesTouchEvents && Date.now() >= suppressMouseUntil) return;
   e.preventDefault();
   e.stopImmediatePropagation();
 }
