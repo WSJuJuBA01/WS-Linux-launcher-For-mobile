@@ -1,733 +1,264 @@
 <!doctype html>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
-
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
 <style>
-* {
-    box-sizing: border-box;
-}
-
-html, body {
-    width: 100%;
-    height: 100%;
-    margin: 0;
-    overflow: hidden;
-    background: #000;
-    user-select: none;
-    -webkit-user-select: none;
-}
-
-body {
-    display: flex;
-    flex-direction: row;
-}
-
-#s {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    touch-action: none;
-}
-
-#bar {
-    z-index: 2;
-    display: flex;
-    flex-direction: column;
-    flex: 0 0 calc(56px + env(safe-area-inset-right));
-    padding-right: env(safe-area-inset-right);
-    background: #151922;
-}
-
-#bar button {
-    flex: 1;
-    min-height: 42px;
-    padding: 4px 2px;
-    border: 0;
-    border-left: 1px solid #ffffff20;
-    background: transparent;
-    color: #e5e7eb;
-    font-size: 12px;
-    touch-action: manipulation;
-}
-
-#bar button:active {
-    background: #ffffff24;
-}
-
-#t {
-    position: fixed;
-    top: 0;
-    width: 1px;
-    height: 1px;
-    opacity: 0;
-}
-
-.pad {
-    position: fixed;
-    bottom: 12px;
-    display: none;
-    grid-template-columns: repeat(3, 58px);
-    grid-auto-rows: 58px;
-    gap: 4px;
-}
-
-.pad button {
-    border-radius: 50%;
-    border: 1px solid #fff8;
-    background: #fff3;
-    color: #fff;
-    font-size: 13px;
-    touch-action: none;
-}
-
-#l {
-    left: 12px;
-}
-
-#a {
-    right: calc(56px + env(safe-area-inset-right) + 12px);
-}
-
-.game .pad {
-    display: grid;
-}
+*{box-sizing:border-box}
+html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#000;user-select:none;-webkit-user-select:none}
+body{display:flex;flex-direction:row}
+#s{flex:1;min-width:0;min-height:0;touch-action:none}
+#bar{z-index:2;display:flex;flex-direction:column;flex:0 0 calc(56px + env(safe-area-inset-right));padding-right:env(safe-area-inset-right);background:#151922}
+#bar button{flex:1;min-height:42px;padding:4px 2px;border:0;border-left:1px solid #ffffff20;background:transparent;color:#e5e7eb;font-size:12px;touch-action:manipulation}
+#bar button:active{background:#ffffff24}
+#t{position:fixed;left:0;bottom:0;width:1px;height:1px;padding:0;border:0;opacity:0;pointer-events:none}
+.pad{position:fixed;bottom:12px;display:none;grid-template-columns:repeat(3,58px);grid-auto-rows:58px;gap:4px}
+.pad button{border-radius:50%;border:1px solid #fff8;background:#fff3;color:#fff;font-size:13px;touch-action:none}
+#l{left:12px}
+#a{right:calc(56px + env(safe-area-inset-right) + 12px)}
+.game .pad{display:grid}
 </style>
-
-<div id="s"></div>
-<div id="bar"></div>
-
-<div id="l" class="pad"></div>
-<div id="a" class="pad"></div>
-
+<div id="s"></div><div id="bar"></div>
+<div id="l" class="pad"></div><div id="a" class="pad"></div>
 <input id="t" type="password" autocomplete="off">
-
 <script type="module">
 import RFB from 'https://cdn.jsdelivr.net/gh/novnc/noVNC@v1.5.0/core/rfb.js';
-
 const $ = id => document.getElementById(id);
+const s = $('s'), t = $('t'), bar = $('bar'), l = $('l'), a = $('a');
 
-const s = $('s');
-const t = $('t');
-const bar = $('bar');
-const l = $('l');
-const a = $('a');
+// После закрытия клавиатуры Android поле может оставаться в фокусе.
+// Снимаем фокус перед любым обычным касанием, чтобы IME не открывалась снова.
+function releaseKeyboardFocus() {
+  if (document.activeElement === t) t.blur();
+}
 
-// Касания работают как тачпад, короткий тап кликает там, где курсор.
-const LONG_PRESS_MS = 600;
-const TOUCH_SLOP = 8;
-const SCROLL_STEP = 24;
-
-// Скорость движения мыши.
-// Раньше было 0.35 — курсор двигался почти втрое медленнее.
-let sensitivity = 1.0;
-
+// Касания работают как тачпад, короткий тап кликает там, где курсор
+const LONG_PRESS_MS = 600, TOUCH_SLOP = 8, SCROLL_STEP = 24;
+let sensitivity = 1.0; // Раньше было 0.35 — курсор двигался почти втрое медленнее.
 const touches = new Map();
+let r, gesture = null, buttonsDown = 0, suppressMouseUntil = 0;
+let curX = 0, curY = 0;
 
-let r;
-let gesture = null;
-let buttonsDown = 0;
-let suppressMouseUntil = 0;
-
-let curX = 0;
-let curY = 0;
-
-const connected = () =>
-    r?._rfbConnectionState === 'connected';
-
+const connected = () => r?._rfbConnectionState === 'connected';
 function showCursor() {
-    const c = s.querySelector('canvas');
-
-    if (!c || !connected()) {
-        return;
-    }
-
-    const b = c.getBoundingClientRect();
-
-    r._cursor.move(
-        b.left + curX * b.width / r._fbWidth,
-        b.top + curY * b.height / r._fbHeight
-    );
+  const c = s.querySelector('canvas');
+  if (!c || !connected()) return;
+  const b = c.getBoundingClientRect();
+  r._cursor.move(b.left + curX * b.width / r._fbWidth,
+                 b.top + curY * b.height / r._fbHeight);
 }
-
 function sendMouse(mask = buttonsDown) {
-    if (!connected()) {
-        return;
-    }
-
-    RFB.messages.pointerEvent(
-        r._sock,
-        Math.round(curX),
-        Math.round(curY),
-        mask
-    );
-
-    showCursor();
+  if (!connected()) return;
+  RFB.messages.pointerEvent(r._sock, Math.round(curX), Math.round(curY), mask);
+  showCursor();
 }
-
 function setButton(bit, down) {
-    buttonsDown = down
-        ? buttonsDown | bit
-        : buttonsDown & ~bit;
-
-    sendMouse();
+  buttonsDown = down ? buttonsDown | bit : buttonsDown & ~bit;
+  sendMouse();
 }
-
 function click(bit) {
-    sendMouse(buttonsDown | bit);
-    sendMouse();
+  sendMouse(buttonsDown | bit);
+  sendMouse();
 }
 
 function go() {
-    r = new RFB(
-        s,
-        'ws://127.0.0.1:5700'
-    );
-
-    r.scaleViewport = true;
-    r.focusOnClick = false;
-    r.showDotCursor = true;
-
-    r.addEventListener('connect', () => {
-        buttonsDown = 0;
-
-        curX = r._fbWidth / 2;
-        curY = r._fbHeight / 2;
-
-        sendMouse();
-    });
-
-    r.addEventListener('disconnect', () => {
-        buttonsDown = 0;
-
-        setTimeout(go, 2000);
-    });
+  r = new RFB(s, 'ws://127.0.0.1:5700');
+  r.scaleViewport = true;
+  r.focusOnClick = false;
+  r.showDotCursor = true;
+  r.addEventListener('connect', () => {
+    buttonsDown = 0;
+    curX = r._fbWidth / 2;
+    curY = r._fbHeight / 2;
+    sendMouse();
+  });
+  r.addEventListener('disconnect', () => {
+    buttonsDown = 0;
+    setTimeout(go, 2000);
+  });
 }
-
 go();
+window.addEventListener('resize', () => setTimeout(showCursor, 200));
 
-window.addEventListener(
-    'resize',
-    () => setTimeout(showCursor, 200)
-);
-
-const averageY = ids =>
-    ids.reduce(
-        (sum, id) => sum + touches.get(id).y,
-        0
-    ) / ids.length;
+const averageY = ids => ids.reduce((sum, id) => sum + touches.get(id).y, 0) / ids.length;
 
 function beginTouch(id, x, y) {
-    touches.set(id, {x, y});
-
-    if (touches.size === 1) {
-        const g = gesture = {
-            type: 'single',
-            id,
-            startX: x,
-            startY: y,
-            moved: false,
-            long: false
-        };
-
-        g.timer = setTimeout(() => {
-            if (gesture === g && !g.moved) {
-                g.long = true;
-                setButton(1, true);
-            }
-        }, LONG_PRESS_MS);
-
-    } else if (
-        touches.size === 2 &&
-        gesture?.type === 'single'
-    ) {
-        clearTimeout(gesture.timer);
-
-        if (gesture.long) {
-            setButton(1, false);
-        }
-
-        const ids = [...touches.keys()];
-
-        gesture = {
-            type: 'multi',
-            ids,
-            startY: averageY(ids),
-            moved: false,
-            canceled: false,
-            rest: 0
-        };
-
-    } else {
-        clearTimeout(gesture?.timer);
-
-        if (buttonsDown & 1) {
-            setButton(1, false);
-        }
-
-        gesture = {
-            type: 'ignored'
-        };
-    }
+  touches.set(id, {x, y});
+  if (touches.size === 1) {
+    const g = gesture = {type: 'single', id, startX: x, startY: y, moved: false, long: false};
+    g.timer = setTimeout(() => {
+      if (gesture === g && !g.moved) {
+        g.long = true;
+        setButton(1, true);
+      }
+    }, LONG_PRESS_MS);
+  } else if (touches.size === 2 && gesture?.type === 'single') {
+    clearTimeout(gesture.timer);
+    if (gesture.long) setButton(1, false);
+    const ids = [...touches.keys()];
+    gesture = {type: 'multi', ids, startY: averageY(ids), moved: false, canceled: false, rest: 0};
+  } else {
+    clearTimeout(gesture?.timer);
+    if (buttonsDown & 1) setButton(1, false);
+    gesture = {type: 'ignored'};
+  }
 }
 
 function moveTouch(id, x, y) {
-    const p = touches.get(id);
-
-    if (!p) {
-        return;
-    }
-
-    const g = gesture;
-
-    const prevY =
-        g?.type === 'multi' && !g.released
-            ? averageY(g.ids)
-            : 0;
-
-    const dx = x - p.x;
-    const dy = y - p.y;
-
-    p.x = x;
-    p.y = y;
-
-    if (g?.type === 'multi') {
-        if (g.canceled || g.released) {
-            return;
-        }
-
-        const nowY = averageY(g.ids);
-
-        if (
-            Math.abs(nowY - g.startY) > TOUCH_SLOP
-        ) {
-            g.moved = true;
-        }
-
-        if (!g.moved) {
-            return;
-        }
-
-        g.rest += prevY - nowY;
-
-        for (
-            ;
-            g.rest >= SCROLL_STEP;
-            g.rest -= SCROLL_STEP
-        ) {
-            click(16);
-        }
-
-        for (
-            ;
-            g.rest <= -SCROLL_STEP;
-            g.rest += SCROLL_STEP
-        ) {
-            click(8);
-        }
-
-        return;
-    }
-
-    if (
-        g?.type !== 'single' ||
-        g.id !== id
-    ) {
-        return;
-    }
-
-    if (
-        !g.moved &&
-        Math.hypot(
-            x - g.startX,
-            y - g.startY
-        ) > TOUCH_SLOP
-    ) {
-        g.moved = true;
-        clearTimeout(g.timer);
-    }
-
-    if (
-        (!g.moved && !g.long) ||
-        !connected()
-    ) {
-        return;
-    }
-
-    const b = s.querySelector('canvas')
-        .getBoundingClientRect();
-
-    const clamp = (v, max) =>
-        Math.max(0, Math.min(max - 1, v));
-
-    curX = clamp(
-        curX +
-        dx * r._fbWidth /
-        Math.max(1, b.width) *
-        sensitivity,
-        r._fbWidth
-    );
-
-    curY = clamp(
-        curY +
-        dy * r._fbHeight /
-        Math.max(1, b.height) *
-        sensitivity,
-        r._fbHeight
-    );
-
-    sendMouse();
+  const p = touches.get(id);
+  if (!p) return;
+  const g = gesture;
+  const prevY = g?.type === 'multi' && !g.released ? averageY(g.ids) : 0;
+  const dx = x - p.x, dy = y - p.y;
+  p.x = x;
+  p.y = y;
+  if (g?.type === 'multi') {
+    if (g.canceled || g.released) return;
+    const nowY = averageY(g.ids);
+    if (Math.abs(nowY - g.startY) > TOUCH_SLOP) g.moved = true;
+    if (!g.moved) return;
+    g.rest += prevY - nowY;
+    for (; g.rest >= SCROLL_STEP; g.rest -= SCROLL_STEP) click(16);
+    for (; g.rest <= -SCROLL_STEP; g.rest += SCROLL_STEP) click(8);
+    return;
+  }
+  if (g?.type !== 'single' || g.id !== id) return;
+  if (!g.moved && Math.hypot(x - g.startX, y - g.startY) > TOUCH_SLOP) {
+    g.moved = true;
+    clearTimeout(g.timer);
+  }
+  if ((!g.moved && !g.long) || !connected()) return;
+  const b = s.querySelector('canvas').getBoundingClientRect();
+  const clamp = (v, max) => Math.max(0, Math.min(max - 1, v));
+  curX = clamp(curX + dx * r._fbWidth / Math.max(1, b.width) * sensitivity, r._fbWidth);
+  curY = clamp(curY + dy * r._fbHeight / Math.max(1, b.height) * sensitivity, r._fbHeight);
+  sendMouse();
 }
 
 function finishTouch(id, canceled) {
-    if (!touches.delete(id)) {
-        return;
+  if (!touches.delete(id)) return;
+  const g = gesture;
+  if (g?.type === 'single' && g.id === id) {
+    clearTimeout(g.timer);
+    if (g.long) setButton(1, false);
+    else if (!canceled && !g.moved) click(1);
+    gesture = null;
+  } else if (g?.type === 'multi') {
+    g.canceled ||= canceled;
+    g.released = true;
+    if (!touches.size) {
+      if (!g.canceled && !g.moved) click(4);
+      gesture = null;
     }
-
-    const g = gesture;
-
-    if (
-        g?.type === 'single' &&
-        g.id === id
-    ) {
-        clearTimeout(g.timer);
-
-        if (g.long) {
-            setButton(1, false);
-        } else if (
-            !canceled &&
-            !g.moved
-        ) {
-            click(1);
-        }
-
-        gesture = null;
-
-    } else if (g?.type === 'multi') {
-        g.canceled ||= canceled;
-        g.released = true;
-
-        if (!touches.size) {
-            if (
-                !g.canceled &&
-                !g.moved
-            ) {
-                click(4);
-            }
-
-            gesture = null;
-        }
-
-    } else if (!touches.size) {
-        gesture = null;
-    }
+  } else if (!touches.size) {
+    gesture = null;
+  }
 }
 
-// Перехватываем касания раньше, чем их получит noVNC.
+// Перехватываем касания раньше, чем их получит noVNC
 function onTouch(type, handler) {
-    s.addEventListener(
-        type,
-        e => {
-            e.preventDefault();
-            e.stopImmediatePropagation();
-
-            suppressMouseUntil = Date.now() + 800;
-
-            for (const p of e.changedTouches) {
-                handler(p);
-            }
-        },
-        {
-            capture: true,
-            passive: false
-        }
-    );
+  s.addEventListener(type, e => {
+    if (type === 'touchstart') releaseKeyboardFocus();
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    suppressMouseUntil = Date.now() + 800;
+    for (const p of e.changedTouches) handler(p);
+  }, {capture: true, passive: false});
 }
+onTouch('touchstart', p => beginTouch(p.identifier, p.clientX, p.clientY));
+onTouch('touchmove', p => moveTouch(p.identifier, p.clientX, p.clientY));
+onTouch('touchend', p => finishTouch(p.identifier, false));
+onTouch('touchcancel', p => finishTouch(p.identifier, true));
+for (const type of ['mousedown', 'mousemove', 'mouseup', 'click'])
+  s.addEventListener(type, e => {
+    if (!touches.size && Date.now() >= suppressMouseUntil) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
 
-onTouch(
-    'touchstart',
-    p => beginTouch(
-        p.identifier,
-        p.clientX,
-        p.clientY
-    )
-);
-
-onTouch(
-    'touchmove',
-    p => moveTouch(
-        p.identifier,
-        p.clientX,
-        p.clientY
-    )
-);
-
-onTouch(
-    'touchend',
-    p => finishTouch(
-        p.identifier,
-        false
-    )
-);
-
-onTouch(
-    'touchcancel',
-    p => finishTouch(
-        p.identifier,
-        true
-    )
-);
-
-for (const type of [
-    'mousedown',
-    'mousemove',
-    'mouseup',
-    'click'
-]) {
-    s.addEventListener(
-        type,
-        e => {
-            if (
-                !touches.size &&
-                Date.now() >= suppressMouseUntil
-            ) {
-                return;
-            }
-
-            e.preventDefault();
-            e.stopImmediatePropagation();
-        },
-        true
-    );
-}
-
-// Геймпад: кнопка держится, пока палец на ней.
+// Геймпад: кнопка держится, пока палец на ней
 function hold(parent, label, sym, cell) {
-    const b = document.createElement('button');
-
-    let down = 0;
-
-    b.textContent = label;
-    b.sym = sym;
-    b.style.gridArea = cell;
-
-    b.onpointerdown = e => {
-        e.preventDefault();
-
-        b.setPointerCapture(e.pointerId);
-
-        down = b.sym;
-
-        r.sendKey(
-            down,
-            null,
-            true
-        );
-    };
-
-    b.onpointerup = b.onpointercancel = () => {
-        if (down) {
-            r.sendKey(
-                down,
-                null,
-                false
-            );
-        }
-
-        down = 0;
-    };
-
-    b.oncontextmenu = e => e.preventDefault();
-
-    parent.append(b);
-
-    return b;
+  const b = document.createElement('button');
+  let down = 0;
+  b.textContent = label;
+  b.sym = sym;
+  b.style.gridArea = cell;
+  b.onpointerdown = e => {
+    e.preventDefault();
+    releaseKeyboardFocus();
+    b.setPointerCapture(e.pointerId);
+    down = b.sym;
+    r.sendKey(down, null, true);
+  };
+  b.onpointerup = b.onpointercancel = () => {
+    if (down) r.sendKey(down, null, false);
+    down = 0;
+  };
+  b.oncontextmenu = e => e.preventDefault();
+  parent.append(b);
+  return b;
 }
-
-const dpad = [
-    hold(l, '↑', 0xff52, '1/2'),
-    hold(l, '←', 0xff51, '2/1'),
-    hold(l, '→', 0xff53, '2/3'),
-    hold(l, '↓', 0xff54, '3/2')
-];
-
-hold(a, 'Esc', 0xff1b, '1/1');
-hold(a, 'Enter', 0xff0d, '1/2');
-hold(a, 'Shift', 0xffe1, '1/3');
-
-hold(a, 'Alt', 0xffe9, '2/1');
-hold(a, 'E', 0x65, '2/2');
-hold(a, 'Tab', 0xff09, '2/3');
-
-hold(a, 'Z', 0x7a, '3/1');
-hold(a, 'Space', 0x20, '3/2');
-hold(a, 'Ctrl', 0xffe3, '3/3');
+const dpad = [hold(l,'↑',0xff52,'1/2'), hold(l,'←',0xff51,'2/1'),
+  hold(l,'→',0xff53,'2/3'), hold(l,'↓',0xff54,'3/2')];
+hold(a,'Esc',0xff1b,'1/1'); hold(a,'Enter',0xff0d,'1/2'); hold(a,'Shift',0xffe1,'1/3');
+hold(a,'Alt',0xffe9,'2/1'); hold(a,'E',0x65,'2/2'); hold(a,'Tab',0xff09,'2/3');
+hold(a,'Z',0x7a,'3/1'); hold(a,'Space',0x20,'3/2'); hold(a,'Ctrl',0xffe3,'3/3');
 
 const sets = [
-    [
-        [0xff52, '↑'],
-        [0xff51, '←'],
-        [0xff53, '→'],
-        [0xff54, '↓']
-    ],
-    [
-        [0x77, 'W'],
-        [0x61, 'A'],
-        [0x64, 'D'],
-        [0x73, 'S']
-    ]
+  [[0xff52,'↑'], [0xff51,'←'], [0xff53,'→'], [0xff54,'↓']],
+  [[0x77,'W'], [0x61,'A'], [0x64,'D'], [0x73,'S']]
 ];
-
 let wasd = 0;
 
 function button(name, action) {
-    const b = document.createElement('button');
-
-    b.textContent = name;
-
-    b.onpointerdown = e => e.preventDefault();
-    b.onclick = action;
-
-    bar.append(b);
-
-    return b;
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.onpointerdown = e => {
+    e.preventDefault();
+    releaseKeyboardFocus();
+  };
+  b.onclick = action;
+  bar.append(b);
+  return b;
 }
-
 button('⌨', () => {
-    t.blur();
-    t.focus();
+  t.blur();
+  t.focus();
 });
-
-button('🎮', () => {
-    document.body.classList.toggle('game');
-});
-
+button('🎮', () => document.body.classList.toggle('game'));
 button('WASD', () => {
-    wasd ^= 1;
-
-    dpad.forEach((b, i) => {
-        [
-            b.sym,
-            b.textContent
-        ] = sets[wasd][i];
-    });
+  wasd ^= 1;
+  dpad.forEach((b, i) => { [b.sym, b.textContent] = sets[wasd][i]; });
 });
+for (const [name, code] of [['Esc',0xff1b], ['Tab',0xff09], ['↑',0xff52], ['↓',0xff54], ['Enter',0xff0d]])
+  button(name, () => r.sendKey(code));
 
-for (const [name, code] of [
-    ['Esc', 0xff1b],
-    ['Tab', 0xff09],
-    ['↑', 0xff52],
-    ['↓', 0xff54],
-    ['Enter', 0xff0d]
-]) {
-    button(name, () => r.sendKey(code));
-}
-
-// Кнопка показывает текущую чувствительность.
-// Нажатие на неё сбрасывает значение к 1.0x.
-const sensitivityButton = button(
-    '1.0×',
-    () => {
-        sensitivity = 1.0;
-        updateSensitivityLabel();
-    }
-);
-
+const sensitivityButton = button('1.0×', () => {
+  sensitivity = 1.0;
+  updateSensitivityLabel();
+});
 function updateSensitivityLabel() {
-    sensitivityButton.textContent =
-        sensitivity.toFixed(1) + '×';
+  sensitivityButton.textContent = sensitivity.toFixed(1) + '×';
 }
-
 function changeSensitivity(delta) {
-    sensitivity = Math.max(
-        0.5,
-        Math.min(
-            3.0,
-            Math.round(
-                (sensitivity + delta) * 100
-            ) / 100
-        )
-    );
-
-    updateSensitivityLabel();
+  sensitivity = Math.max(0.5, Math.min(3.0,
+    Math.round((sensitivity + delta) * 100) / 100));
+  updateSensitivityLabel();
 }
-
-button(
-    'М−',
-    () => changeSensitivity(-0.25)
-);
-
-button(
-    'М+',
-    () => changeSensitivity(0.25)
-);
+button('М−', () => changeSensitivity(-0.25));
+button('М+', () => changeSensitivity(0.25));
 
 function type(c) {
-    const n = c.codePointAt(0);
-
-    const shift =
-        /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(c);
-
-    if (shift) {
-        r.sendKey(
-            0xffe1,
-            'ShiftLeft',
-            true
-        );
-    }
-
-    r.sendKey(
-        n < 256
-            ? n
-            : 0x01000000 + n
-    );
-
-    if (shift) {
-        r.sendKey(
-            0xffe1,
-            'ShiftLeft',
-            false
-        );
-    }
+  const n = c.codePointAt(0), shift = /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(c);
+  if (shift) r.sendKey(0xffe1, 'ShiftLeft', true);
+  r.sendKey(n < 256 ? n : 0x01000000 + n);
+  if (shift) r.sendKey(0xffe1, 'ShiftLeft', false);
 }
-
 t.value = ' ';
-
 t.oninput = () => {
-    if (!t.value) {
-        r.sendKey(0xff08);
-    } else {
-        for (const c of t.value.slice(1)) {
-            type(c);
-        }
-    }
-
-    t.value = ' ';
+  if (!t.value) r.sendKey(0xff08);
+  else for (const c of t.value.slice(1)) type(c);
+  t.value = ' ';
 };
-
-t.onkeydown = e => {
-    if (e.key === 'Enter') {
-        r.sendKey(0xff0d);
-    }
-};
-
-const ic = d => `
-<svg
-    viewBox="0 0 24 24"
-    width="20"
-    height="20"
-    fill="none"
-    stroke="currentColor"
-    stroke-width="2"
-    stroke-linecap="round"
->
-    <path d="${d}"/>
-</svg>`;
-
-bar.children[0].innerHTML = ic(
-    'M3 6h18v12H3zM7 10h0M12 10h0M17 10h0M8 14h8'
-);
-
-bar.children[1].innerHTML = ic(
-    'M7 8h10a5 5 0 0 1 0 10l-3-3h-4l-3 3A5 5 0 0 1 7 8zM8 10v4M6 12h4M16 12h0'
-);
-  </script>
+t.onkeydown = e => { if (e.key === 'Enter') r.sendKey(0xff0d); };
+const ic = d => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="${d}"/></svg>`;
+bar.children[0].innerHTML = ic('M3 6h18v12H3zM7 10h0M12 10h0M17 10h0M8 14h8');
+bar.children[1].innerHTML = ic('M7 8h10a5 5 0 0 1 0 10l-3-3h-4l-3 3A5 5 0 0 1 7 8zM8 10v4M6 12h4M16 12h0');
+    </script>
