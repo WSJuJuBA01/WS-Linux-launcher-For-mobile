@@ -6,14 +6,14 @@ on:
 
 jobs:
   apk:
-    name: Build WS Linux APK (PRoot ARM64)
+    name: Build WS Linux APK · PRoot + PTY
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout project
         uses: actions/checkout@v4
 
-      - name: Setup Java
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -24,16 +24,16 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Install Android NDK
+      - name: Setup Android SDK and NDK
         uses: android-actions/setup-android@v3
 
-      - name: Install build tools and NDK
+      - name: Install build tools
         shell: bash
         run: |
           set -euo pipefail
 
           sudo apt-get update
-          sudo apt-get install -y build-essential git python3 file
+          sudo apt-get install -y build-essential git curl file python3
 
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager "ndk;28.2.13676358"
@@ -65,6 +65,7 @@ jobs:
           "$PROOT_SOURCE/tools/build-static-aarch64.sh"
 
           mkdir -p app/src/main/jniLibs/arm64-v8a
+          mkdir -p app/src/main/assets/licenses
 
           install -m 0755 "$PROOT_OUTPUT/proot" \
             app/src/main/jniLibs/arm64-v8a/libproot.so
@@ -73,18 +74,54 @@ jobs:
             app/src/main/jniLibs/arm64-v8a/libproot-loader.so
 
           install -m 0644 "$PROOT_SOURCE/COPYING" \
-            app/src/main/assets/proot-COPYING.txt
+            app/src/main/assets/licenses/PROOT-COPYING.txt
 
-          if [[ -s "$PROOT_OUTPUT/loader32" ]]; then
-            install -m 0755 "$PROOT_OUTPUT/loader32" \
-              app/src/main/jniLibs/arm64-v8a/libproot-loader32.so
-          fi
+      - name: Build native PTY runner
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          file app/src/main/jniLibs/arm64-v8a/libproot.so
-          file app/src/main/jniLibs/arm64-v8a/libproot-loader.so
+          NDK_BIN="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
-          test -s app/src/main/jniLibs/arm64-v8a/libproot.so
-          test -s app/src/main/jniLibs/arm64-v8a/libproot-loader.so
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+
+          "$NDK_BIN/aarch64-linux-android26-clang" \
+            -std=c11 -O2 -Wall -Wextra -Werror \
+            -fPIE -pie \
+            -Wl,-z,relro,-z,now,-z,max-page-size=16384 \
+            app/src/main/cpp/pty-runner.c \
+            -o app/src/main/jniLibs/arm64-v8a/libwspty.so
+
+          chmod 0755 app/src/main/jniLibs/arm64-v8a/libwspty.so
+
+          file app/src/main/jniLibs/arm64-v8a/libwspty.so
+
+      - name: Download xterm.js
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p app/src/main/assets/xterm
+
+          curl -fL --retry 3 \
+            https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/lib/xterm.js \
+            -o app/src/main/assets/xterm/xterm.js
+
+          curl -fL --retry 3 \
+            https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/css/xterm.css \
+            -o app/src/main/assets/xterm/xterm.css
+
+          curl -fL --retry 3 \
+            https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.js \
+            -o app/src/main/assets/xterm/addon-fit.js
+
+          curl -fL --retry 3 \
+            https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/LICENSE \
+            -o app/src/main/assets/licenses/XTERM-LICENSE.txt
+
+          test -s app/src/main/assets/xterm/xterm.js
+          test -s app/src/main/assets/xterm/xterm.css
+          test -s app/src/main/assets/xterm/addon-fit.js
 
       - name: Download noVNC
         shell: bash
@@ -99,17 +136,18 @@ jobs:
             .novnc
 
           rm -rf app/src/main/assets/novnc
+
           mkdir -p app/src/main/assets/novnc
 
           cp -a .novnc/core app/src/main/assets/novnc/
           cp -a .novnc/vendor app/src/main/assets/novnc/ || true
 
           cp .novnc/LICENSE.txt \
-            app/src/main/assets/novnc/LICENSE.txt
+            app/src/main/assets/licenses/NOVNC-LICENSE.txt
 
           test -s app/src/main/assets/novnc/core/rfb.js
 
-      - name: Verify PRoot runtime
+      - name: Verify native runtime and terminal assets
         shell: bash
         run: |
           set -euo pipefail
@@ -120,9 +158,19 @@ jobs:
           file app/src/main/jniLibs/arm64-v8a/libproot-loader.so \
             | grep -q 'ARM aarch64'
 
+          file app/src/main/jniLibs/arm64-v8a/libwspty.so \
+            | grep -q 'ARM aarch64'
+
+          test -x app/src/main/jniLibs/arm64-v8a/libproot.so
+          test -x app/src/main/jniLibs/arm64-v8a/libproot-loader.so
+          test -x app/src/main/jniLibs/arm64-v8a/libwspty.so
+
+          test -s app/src/main/assets/terminal.html
+          test -s app/src/main/assets/xterm/xterm.js
+          test -s app/src/main/assets/xterm/addon-fit.js
           test -s app/src/main/assets/novnc/core/rfb.js
 
-          echo "PRoot ARM64 и noVNC подготовлены."
+          echo "PRoot + loader + PTY + xterm.js + noVNC are ready."
 
       - name: Build APK
         run: gradle assembleDebug
@@ -130,5 +178,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: WS-Linux-PRoot
+          name: WS-Linux-PRoot-PTY
           path: app/build/outputs/apk/debug/*.apk
