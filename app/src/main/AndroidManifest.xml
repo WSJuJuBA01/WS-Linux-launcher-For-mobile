@@ -1,3 +1,4 @@
+
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -5,9 +6,10 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
-        android:label="WS Linux VM"
+        android:label="WS Linux"
         android:usesCleartextTraffic="true"
         android:allowBackup="false"
+        android:extractNativeLibs="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
         <activity
@@ -23,10 +25,17 @@
         </activity>
 
         <activity
-            android:name=".VmActivity"
-            android:screenOrientation="sensorLandscape"
+            android:name=".ProotActivity"
+            android:exported="false"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden" />
 
+        <activity
+            android:name=".DesktopActivity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboard|keyboardHidden" />
+
     </application>
+
 </manifest>
