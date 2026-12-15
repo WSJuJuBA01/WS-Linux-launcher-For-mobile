@@ -1,0 +1,287 @@
+
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+
+<link rel="stylesheet" href="xterm/xterm.css">
+
+<style>
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    background: #090d14;
+    color: #eaf0fa;
+    font-family: Arial, sans-serif;
+}
+
+body {
+    display: flex;
+    flex-direction: column;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+}
+
+#toolbar {
+    min-height: 42px;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 7px;
+    background: #151d2a;
+    border-bottom: 1px solid #ffffff12;
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: none;
+}
+
+#toolbar::-webkit-scrollbar {
+    display: none;
+}
+
+#toolbar button {
+    height: 32px;
+    min-width: 34px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 8px;
+    background: #293650;
+    color: #fff;
+    font-size: 12px;
+    flex: 0 0 auto;
+    touch-action: manipulation;
+}
+
+#toolbar button.active {
+    background: #526da8;
+}
+
+#hint {
+    margin-left: auto;
+    color: #9aa7bd;
+    font-size: 10px;
+    white-space: nowrap;
+    flex: 0 0 auto;
+}
+
+#terminal {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    padding: 5px 4px 3px;
+    overflow: hidden;
+}
+
+.xterm {
+    height: 100%;
+    padding: 3px;
+}
+
+.xterm-viewport {
+    overscroll-behavior: contain;
+}
+
+.xterm-screen {
+    touch-action: pan-y;
+}
+</style>
+</head>
+
+<body>
+
+<div id="toolbar">
+    <button onclick="focusTerminal()">⌨</button>
+    <button id="ctrlButton" onclick="toggleCtrl()">Ctrl</button>
+    <button onclick="sendKey('\u001b')">Esc</button>
+    <button onclick="sendKey('\t')">Tab</button>
+    <button onclick="sendKey('\u0003')">^C</button>
+    <button onclick="sendKey('\u0004')">^D</button>
+    <button onclick="sendKey('\u001a')">^Z</button>
+    <button onclick="sendKey('\u001b[A')">↑</button>
+    <button onclick="sendKey('\u001b[B')">↓</button>
+    <button onclick="sendKey('\u001b[D')">←</button>
+    <button onclick="sendKey('\u001b[C')">→</button>
+    <button onclick="clearTerminal()">Очистить</button>
+    <span id="hint">PRoot · PTY</span>
+</div>
+
+<div id="terminal"></div>
+
+<script src="xterm/xterm.js"></script>
+<script src="xterm/addon-fit.js"></script>
+
+<script>
+(function() {
+    const term = new Terminal({
+        cursorBlink: true,
+        cursorStyle: 'block',
+        scrollback: 12000,
+        convertEol: false,
+        allowProposedApi: true,
+        fontFamily: 'monospace',
+        fontSize: 14,
+        lineHeight: 1.15,
+        theme: {
+            background: '#090d14',
+            foreground: '#eaf0fa',
+            cursor: '#8daaff',
+            selectionBackground: '#536b9c88',
+            black: '#111827',
+            red: '#ff7777',
+            green: '#74d99a',
+            yellow: '#ffc875',
+            blue: '#8daaff',
+            magenta: '#d6a5ff',
+            cyan: '#78dce8',
+            white: '#eaf0fa',
+            brightBlack: '#667085',
+            brightRed: '#ff9999',
+            brightGreen: '#9be9b4',
+            brightYellow: '#ffdb9c',
+            brightBlue: '#a9bdff',
+            brightMagenta: '#e4c2ff',
+            brightCyan: '#9cecf1',
+            brightWhite: '#ffffff'
+        }
+    });
+
+    const fitAddon = new FitAddon.FitAddon();
+
+    term.loadAddon(fitAddon);
+    term.open(document.getElementById('terminal'));
+
+    let fitQueued = false;
+    let ctrlArmed = false;
+
+    function fit() {
+        if (fitQueued) return;
+
+        fitQueued = true;
+
+        requestAnimationFrame(function() {
+            fitQueued = false;
+
+            try {
+                fitAddon.fit();
+
+                if (window.AndroidTerminal) {
+                    AndroidTerminal.resize(
+                        term.cols,
+                        term.rows
+                    );
+                }
+            } catch (e) {}
+        });
+    }
+
+    function send(data) {
+        if (window.AndroidTerminal) {
+            AndroidTerminal.write(data);
+        }
+
+        term.focus();
+    }
+
+    term.onData(function(data) {
+        if (ctrlArmed) {
+            ctrlArmed = false;
+
+            const button = document.getElementById('ctrlButton');
+            button.classList.remove('active');
+
+            let converted = '';
+
+            for (const ch of data) {
+                const code = ch.toLowerCase().charCodeAt(0);
+
+                if (code >= 97 && code <= 122) {
+                    converted += String.fromCharCode(code - 96);
+
+                } else if (ch === ' ') {
+                    converted += '\u0000';
+
+                } else {
+                    converted += ch;
+                }
+            }
+
+            data = converted;
+        }
+
+        send(data);
+    });
+
+    term.onResize(function(size) {
+        if (window.AndroidTerminal) {
+            AndroidTerminal.resize(
+                size.cols,
+                size.rows
+            );
+        }
+    });
+
+    window.wsTerminalWrite = function(data) {
+        try {
+            term.write(data);
+        } catch (e) {}
+    };
+
+    window.wsTerminalFocus = function() {
+        term.focus();
+    };
+
+    window.wsTerminalFit = fit;
+
+    window.focusTerminal = function() {
+        term.focus();
+    };
+
+    window.sendKey = send;
+
+    window.toggleCtrl = function() {
+        ctrlArmed = !ctrlArmed;
+
+        const button = document.getElementById('ctrlButton');
+        button.classList.toggle('active', ctrlArmed);
+
+        term.focus();
+    };
+
+    window.clearTerminal = function() {
+        term.clear();
+        term.focus();
+    };
+
+    window.addEventListener('resize', fit);
+
+    window.addEventListener(
+        'orientationchange',
+        function() {
+            setTimeout(fit, 250);
+        }
+    );
+
+    window.addEventListener(
+        'load',
+        function() {
+            fit();
+            term.focus();
+        }
+    );
+
+    setTimeout(fit, 100);
+    setTimeout(fit, 500);
+})();
+</script>
+
+</body>
+</html>
