@@ -1,12 +1,12 @@
 
-name: WS Linux VM Build
+name: WS Linux PRoot Build
 
 on:
   workflow_dispatch:
 
 jobs:
   apk:
-    name: Build Android APK
+    name: Build WS Linux APK (PRoot ARM64)
     runs-on: ubuntu-latest
 
     steps:
@@ -24,81 +24,73 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Download and extract UEFI firmware
+      - name: Install Android NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install build tools and NDK
         shell: bash
         run: |
           set -euo pipefail
 
           sudo apt-get update
-          sudo apt-get install -y dpkg-dev python3 xz-utils
+          sudo apt-get install -y build-essential git python3 file
 
-          mkdir -p "$RUNNER_TEMP/ws-firmware-debs"
-          mkdir -p "$GITHUB_WORKSPACE/.firmware"
-          mkdir -p app/src/main/assets/firmware
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;28.2.13676358"
 
-          cd "$RUNNER_TEMP/ws-firmware-debs"
+      - name: Build static Android PRoot
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          apt-get download ovmf-generic qemu-efi-aarch64
+          PROOT_SOURCE="$RUNNER_TEMP/proot-static"
+          PROOT_OUTPUT="$RUNNER_TEMP/proot-output"
 
-          for deb in ./*.deb; do
-            dpkg-deb -x "$deb" "$GITHUB_WORKSPACE/.firmware"
-          done
+          mkdir -p "$PROOT_SOURCE"
 
-          cd "$GITHUB_WORKSPACE"
+          git -C "$PROOT_SOURCE" init
 
-          echo "=== Проверка OVMF ==="
+          git -C "$PROOT_SOURCE" remote add origin \
+            https://github.com/berilevi/proot-static.git
 
-          OVMF_CODE=".firmware/usr/share/OVMF/OVMF_CODE_4M.fd"
-          OVMF_VARS=".firmware/usr/share/OVMF/OVMF_VARS_4M.fd"
+          git -C "$PROOT_SOURCE" fetch --depth 1 origin \
+            6f8ebfd8e24887dfba64c3f2d7d5fe9dc059b60e
 
-          echo "=== Проверка AAVMF ==="
+          git -C "$PROOT_SOURCE" checkout --detach FETCH_HEAD
 
-          AAVMF_CODE=".firmware/usr/share/AAVMF/AAVMF_CODE.fd"
-          AAVMF_VARS=".firmware/usr/share/AAVMF/AAVMF_VARS.fd"
+          NDK="$ANDROID_HOME/ndk/28.2.13676358" \
+          ARCH=aarch64 \
+          API=26 \
+          REPO_ARTIFACT_DIR="$PROOT_OUTPUT" \
+          "$PROOT_SOURCE/tools/build-static-aarch64.sh"
 
-          if [[ ! -e "$AAVMF_CODE" ]]; then
-            echo "Символическая ссылка AAVMF_CODE.fd отсутствует."
-            echo "Использую обычную прошивку без Secure Boot."
+          mkdir -p app/src/main/jniLibs/arm64-v8a
 
-            AAVMF_CODE=".firmware/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd"
+          install -m 0755 "$PROOT_OUTPUT/proot" \
+            app/src/main/jniLibs/arm64-v8a/libproot.so
+
+          install -m 0755 "$PROOT_OUTPUT/loader" \
+            app/src/main/jniLibs/arm64-v8a/libproot-loader.so
+
+          install -m 0644 "$PROOT_SOURCE/COPYING" \
+            app/src/main/assets/proot-COPYING.txt
+
+          if [[ -s "$PROOT_OUTPUT/loader32" ]]; then
+            install -m 0755 "$PROOT_OUTPUT/loader32" \
+              app/src/main/jniLibs/arm64-v8a/libproot-loader32.so
           fi
 
-          for item in \
-            "$OVMF_CODE" \
-            "$OVMF_VARS" \
-            "$AAVMF_CODE" \
-            "$AAVMF_VARS"; do
+          file app/src/main/jniLibs/arm64-v8a/libproot.so
+          file app/src/main/jniLibs/arm64-v8a/libproot-loader.so
 
-            if [[ ! -s "$item" ]]; then
-              echo "ERROR: Файл не найден или пустой: $item"
-              exit 1
-            fi
-          done
-
-          echo "=== Копирование UEFI ==="
-
-          cp -L "$OVMF_CODE" \
-            app/src/main/assets/firmware/OVMF_CODE.fd
-
-          cp -L "$OVMF_VARS" \
-            app/src/main/assets/firmware/OVMF_VARS.fd
-
-          cp -L "$AAVMF_CODE" \
-            app/src/main/assets/firmware/AAVMF_CODE.fd
-
-          cp -L "$AAVMF_VARS" \
-            app/src/main/assets/firmware/AAVMF_VARS.fd
-
-          echo "=== Размеры прошивок ==="
-          ls -lh app/src/main/assets/firmware/
-
-          echo "UEFI успешно подготовлен."
-
-      - name: Fetch QEMU
-        run: python3 tools/fetch_qemu.py
+          test -s app/src/main/jniLibs/arm64-v8a/libproot.so
+          test -s app/src/main/jniLibs/arm64-v8a/libproot-loader.so
 
       - name: Download noVNC
+        shell: bash
         run: |
+          set -euo pipefail
+
           git clone \
             --depth 1 \
             --recurse-submodules \
@@ -107,7 +99,6 @@ jobs:
             .novnc
 
           rm -rf app/src/main/assets/novnc
-
           mkdir -p app/src/main/assets/novnc
 
           cp -a .novnc/core app/src/main/assets/novnc/
@@ -116,25 +107,22 @@ jobs:
           cp .novnc/LICENSE.txt \
             app/src/main/assets/novnc/LICENSE.txt
 
-      - name: Verify emulator files
+          test -s app/src/main/assets/novnc/core/rfb.js
+
+      - name: Verify PRoot runtime
         shell: bash
         run: |
           set -euo pipefail
 
-          file app/src/main/assets/qemu-prefix/bin/qemu-system-aarch64 |
-            grep -q 'ARM aarch64'
+          file app/src/main/jniLibs/arm64-v8a/libproot.so \
+            | grep -q 'ARM aarch64'
 
-          file app/src/main/assets/qemu-prefix/bin/qemu-system-x86_64 |
-            grep -q 'ARM aarch64'
-
-          test -s app/src/main/assets/firmware/OVMF_CODE.fd
-          test -s app/src/main/assets/firmware/OVMF_VARS.fd
-          test -s app/src/main/assets/firmware/AAVMF_CODE.fd
-          test -s app/src/main/assets/firmware/AAVMF_VARS.fd
+          file app/src/main/jniLibs/arm64-v8a/libproot-loader.so \
+            | grep -q 'ARM aarch64'
 
           test -s app/src/main/assets/novnc/core/rfb.js
 
-          echo "Все файлы эмулятора найдены."
+          echo "PRoot ARM64 и noVNC подготовлены."
 
       - name: Build APK
         run: gradle assembleDebug
@@ -142,5 +130,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: WS-Linux-VM
+          name: WS-Linux-PRoot
           path: app/build/outputs/apk/debug/*.apk
