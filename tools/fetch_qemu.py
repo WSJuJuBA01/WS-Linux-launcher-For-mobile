@@ -1,6 +1,7 @@
 
 #!/usr/bin/env python3
-"""Download Termux/aarch64 QEMU and its runtime dependencies."""
+
+"""Build Android ARM64 QEMU runtime for WS Linux VM."""
 
 import gzip
 import hashlib
@@ -25,12 +26,18 @@ BASE = "https://packages.termux.dev/apt/termux-main"
 INDEX_URL = BASE + "/dists/stable/main/binary-aarch64/Packages.gz"
 
 TERMUX_PREFIX = "/data/data/com.termux/files/usr"
-
 USER_AGENT = "WS-Linux-VM-Builder/2.1"
+
+ROOT_PACKAGES = [
+    "qemu-system-x86-64-headless",
+    "qemu-system-aarch64-headless",
+    "libandroid-shmem",
+    "ca-certificates",
+]
 
 
 def fetch_bytes(url, attempts=3):
-    last_error = None
+    error = None
 
     for attempt in range(1, attempts + 1):
         try:
@@ -39,17 +46,25 @@ def fetch_bytes(url, attempts=3):
                 headers={"User-Agent": USER_AGENT}
             )
 
-            with urllib.request.urlopen(request, timeout=120) as response:
+            with urllib.request.urlopen(
+                request,
+                timeout=120
+            ) as response:
                 return response.read()
 
         except Exception as exc:
-            last_error = exc
+            error = exc
+
+            print(
+                f"WARNING: попытка {attempt}/{attempts}: {exc}",
+                flush=True
+            )
 
             if attempt < attempts:
                 time.sleep(attempt * 2)
 
     raise RuntimeError(
-        f"Не удалось скачать {url}: {last_error}"
+        f"Не удалось скачать {url}: {error}"
     )
 
 
@@ -80,23 +95,20 @@ def parse_index(raw):
     return packages
 
 
-def split_dependency_groups(value):
+def dependency_groups(value):
     groups = []
 
-    if not value:
-        return groups
-
-    for group in value.split(","):
+    for group in (value or "").split(","):
         alternatives = []
 
-        for alternative in group.split("|"):
-            item = re.sub(r"\([^)]*\)", " ", alternative)
-            item = re.sub(r"\[[^]]*\]", " ", item)
-            item = re.sub(r"<[^>]*>", " ", item)
+        for alt in group.split("|"):
+            alt = re.sub(r"\([^)]*\)", " ", alt)
+            alt = re.sub(r"\[[^]]*\]", " ", alt)
+            alt = re.sub(r"<[^>]*>", " ", alt)
 
             match = re.search(
                 r"[A-Za-z0-9][A-Za-z0-9+.-]*",
-                item
+                alt
             )
 
             if match:
@@ -111,19 +123,17 @@ def split_dependency_groups(value):
 def build_providers(packages):
     providers = defaultdict(list)
 
-    for package_name, metadata in packages.items():
-        groups = split_dependency_groups(
+    for name, metadata in packages.items():
+        for group in dependency_groups(
             metadata.get("Provides", "")
-        )
-
-        for group in groups:
-            for provided_name in group:
-                providers[provided_name].append(package_name)
+        ):
+            for provided in group:
+                providers[provided].append(name)
 
     return providers
 
 
-def resolve_package_name(alternatives, packages, providers):
+def resolve_dependency(alternatives, packages, providers):
     for name in alternatives:
         if name in packages:
             return name
@@ -147,52 +157,47 @@ def download_package(name, metadata, destination):
 
     if not expected or actual != expected:
         raise RuntimeError(
-            f"SHA256 не совпал для {name}: "
-            f"ожидался {expected or 'пустой хэш'}, "
-            f"получен {actual}"
+            f"SHA256 не совпал для {name}"
         )
 
     destination.write_bytes(payload)
 
 
-def resolve_termux_symlink(link_path, raw_target, prefix_root):
+def map_termux_target(raw_target, link_path):
+    if raw_target.startswith(TERMUX_PREFIX + "/"):
+        return PREFIX / raw_target[len(TERMUX_PREFIX) + 1:]
+
+    if raw_target == TERMUX_PREFIX:
+        return PREFIX
+
     if os.path.isabs(raw_target):
+        return None
 
-        if raw_target == TERMUX_PREFIX:
-            candidate = prefix_root
+    return link_path.parent / raw_target
 
-        elif raw_target.startswith(TERMUX_PREFIX + "/"):
-            candidate = (
-                prefix_root /
-                raw_target[len(TERMUX_PREFIX) + 1:]
-            )
 
-        else:
-            candidate = Path(raw_target)
-
-    else:
-        candidate = link_path.parent / raw_target
-
-    resolved = candidate.resolve(strict=True)
-    root_resolved = prefix_root.resolve()
-
+def inside_prefix(path):
     try:
-        resolved.relative_to(root_resolved)
+        path.relative_to(PREFIX.resolve())
+        return True
 
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Ссылка выходит за пределы QEMU runtime: "
-            f"{link_path} -> {raw_target}"
-        ) from exc
-
-    return resolved
+    except ValueError:
+        return False
 
 
-def flatten_symlinks(prefix_root):
-    """Replace symlinks with real files for Android APK assets."""
+def flatten_symlinks():
+    """
+    Convert valid internal symlinks to real files.
+
+    Missing optional links are skipped. This is important
+    for Termux paths such as etc/tls/certs, which may not
+    exist in a clean package installation.
+    """
+
+    print("Обрабатываю символические ссылки...", flush=True)
 
     for current, dirs, files in os.walk(
-        prefix_root,
+        PREFIX,
         topdown=False,
         followlinks=False
     ):
@@ -205,15 +210,57 @@ def flatten_symlinks(prefix_root):
 
             raw_target = os.readlink(item)
 
-            target = resolve_termux_symlink(
-                item,
+            candidate = map_termux_target(
                 raw_target,
-                prefix_root
+                item
             )
 
-            if target == item:
+            if candidate is None:
+                print(
+                    f"[SKIP] Внешняя системная ссылка: "
+                    f"{item.relative_to(PREFIX)} -> {raw_target}",
+                    flush=True
+                )
+
+                item.unlink()
+                continue
+
+            if not candidate.exists():
+                print(
+                    f"[SKIP] Необязательная отсутствующая ссылка: "
+                    f"{item.relative_to(PREFIX)} -> {raw_target}",
+                    flush=True
+                )
+
+                item.unlink()
+                continue
+
+            try:
+                target = candidate.resolve(strict=True)
+
+            except (OSError, RuntimeError) as exc:
+                print(
+                    f"[SKIP] Не удалось разрешить ссылку: "
+                    f"{item.relative_to(PREFIX)}: {exc}",
+                    flush=True
+                )
+
+                item.unlink()
+                continue
+
+            if not inside_prefix(target):
+                print(
+                    f"[SKIP] Ссылка за пределы prefix: "
+                    f"{item.relative_to(PREFIX)}",
+                    flush=True
+                )
+
+                item.unlink()
+                continue
+
+            if target == item.resolve(strict=False):
                 raise RuntimeError(
-                    f"Циклическая ссылка: {item}"
+                    f"Обнаружена циклическая ссылка: {item}"
                 )
 
             item.unlink()
@@ -228,31 +275,37 @@ def flatten_symlinks(prefix_root):
 
             elif target.is_file():
 
-                shutil.copy2(target, item)
+                shutil.copy2(
+                    target,
+                    item
+                )
 
             else:
-                raise RuntimeError(
-                    f"Неизвестный тип цели ссылки: {target}"
+                print(
+                    f"[SKIP] Неизвестный тип ссылки: {item}",
+                    flush=True
                 )
+
+            print(
+                f"[LINK] {item.relative_to(PREFIX)}",
+                flush=True
+            )
 
     remaining = []
 
     for current, dirs, files in os.walk(
-        prefix_root,
+        PREFIX,
         followlinks=False
     ):
-
         for name in dirs + files:
-            item = Path(current) / name
+            path = Path(current) / name
 
-            if item.is_symlink():
-                remaining.append(
-                    str(item.relative_to(prefix_root))
-                )
+            if path.is_symlink():
+                remaining.append(str(path))
 
     if remaining:
         raise RuntimeError(
-            "Не удалось преобразовать символические ссылки: "
+            "Остались необработанные ссылки: "
             + ", ".join(remaining[:20])
         )
 
@@ -261,37 +314,24 @@ def main():
 
     print("[1/5] Загружаю индекс Termux...", flush=True)
 
-    index_raw = fetch_bytes(INDEX_URL)
+    raw = fetch_bytes(INDEX_URL)
 
-    try:
-        index_raw = gzip.decompress(index_raw)
+    packages = parse_index(
+        gzip.decompress(raw)
+    )
 
-    except OSError as exc:
-        raise RuntimeError(
-            "Индекс Termux повреждён или не является gzip"
-        ) from exc
-
-    packages = parse_index(index_raw)
     providers = build_providers(packages)
 
-    roots = [
-        "qemu-system-x86-64-headless",
-        "qemu-system-aarch64-headless",
-        "libandroid-shmem",
-    ]
-
-    for root_name in roots:
-
-        if root_name not in packages:
+    for name in ROOT_PACKAGES:
+        if name not in packages:
             raise RuntimeError(
-                f"В индексе Termux не найден пакет {root_name}. "
-                "Проверь доступность репозитория."
+                f"Не найден обязательный пакет Termux: {name}"
             )
 
-    print("[2/5] Разрешаю зависимости QEMU...", flush=True)
+    print("[2/5] Разрешаю зависимости...", flush=True)
 
     selected = set()
-    queue = deque(roots)
+    queue = deque(ROOT_PACKAGES)
 
     while queue:
 
@@ -309,18 +349,18 @@ def main():
 
         selected.add(name)
 
-        depends = ",".join(
-            part
-            for part in (
+        dependencies = ",".join(
+            value
+            for value in (
                 metadata.get("Pre-Depends", ""),
-                metadata.get("Depends", ""),
+                metadata.get("Depends", "")
             )
-            if part
+            if value
         )
 
-        for alternatives in split_dependency_groups(depends):
+        for alternatives in dependency_groups(dependencies):
 
-            dependency = resolve_package_name(
+            dependency = resolve_dependency(
                 alternatives,
                 packages,
                 providers
@@ -349,12 +389,12 @@ def main():
     PREFIX.mkdir(parents=True, exist_ok=True)
     DEBS.mkdir(parents=True, exist_ok=True)
 
-    print("[3/5] Скачиваю и распаковываю пакеты...", flush=True)
+    print("[3/5] Скачиваю пакеты...", flush=True)
 
-    for index, name in enumerate(sorted(selected), start=1):
+    for index, name in enumerate(sorted(selected), 1):
 
         metadata = packages[name]
-        deb_path = DEBS / f"{name}.deb"
+        deb = DEBS / f"{name}.deb"
 
         print(
             f"[{index}/{len(selected)}] {name}",
@@ -364,31 +404,29 @@ def main():
         download_package(
             name,
             metadata,
-            deb_path
+            deb
         )
 
         subprocess.run(
             [
                 "dpkg-deb",
                 "-x",
-                str(deb_path),
+                str(deb),
                 str(PREFIX)
             ],
             check=True
         )
 
-    print(
-        "[4/5] Подготавливаю runtime для Android...",
-        flush=True
-    )
+    print("[4/5] Обрабатываю runtime...", flush=True)
 
-    flatten_symlinks(PREFIX)
+    flatten_symlinks()
 
+    # Remove development-only files, not runtime libraries.
     for relative in (
         "share/man",
         "share/doc",
         "include",
-        "lib/pkgconfig",
+        "lib/pkgconfig"
     ):
 
         path = PREFIX / relative
@@ -396,48 +434,60 @@ def main():
         if path.exists():
             shutil.rmtree(path)
 
-    arm_binary = PREFIX / "bin/qemu-system-aarch64"
-    x86_binary = PREFIX / "bin/qemu-system-x86_64"
+    binaries = [
+        PREFIX / "bin/qemu-system-aarch64",
+        PREFIX / "bin/qemu-system-x86_64"
+    ]
 
-    for binary in (arm_binary, x86_binary):
+    for binary in binaries:
 
         if not binary.is_file() or binary.stat().st_size == 0:
             raise RuntimeError(
-                f"Не найден бинарник QEMU: {binary}"
+                f"Не найден QEMU-бинарник: {binary}"
             )
 
         binary.chmod(
             binary.stat().st_mode | 0o111
         )
 
-    qemu_data = PREFIX / "share/qemu"
+    cert_file = PREFIX / "etc/tls/cert.pem"
 
-    if not qemu_data.exists():
+    if cert_file.exists():
         print(
-            "WARNING: share/qemu отсутствует; "
-            "потребуется отдельная проверка каталога данных QEMU.",
+            "CA certificates: найден cert.pem",
+            flush=True
+        )
+    else:
+        print(
+            "WARNING: cert.pem не найден; проверка TLS в runtime требует внимания.",
             flush=True
         )
 
     shutil.rmtree(DEBS, ignore_errors=True)
 
-    print("[5/5] QEMU runtime готов.", flush=True)
+    print("[5/5] Готово!", flush=True)
 
-    print(f"ARM64 binary: {arm_binary}", flush=True)
-    print(f"x86_64 binary: {x86_binary}", flush=True)
+    print("ARM64 QEMU:", binaries[0], flush=True)
+    print("x86_64 QEMU:", binaries[1], flush=True)
+
+    print(
+        "Runtime:",
+        PREFIX,
+        flush=True
+    )
 
 
 if __name__ == "__main__":
 
     try:
-        raise SystemExit(main())
+        main()
 
-    except Exception as error:
+    except Exception as exc:
 
         print(
-            f"ERROR: {error}",
+            f"ERROR: {exc}",
             file=sys.stderr,
             flush=True
         )
 
-        raise SystemExit(1)
+        sys.exit(1)
